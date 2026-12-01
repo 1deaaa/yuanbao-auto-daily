@@ -313,18 +313,6 @@ class WorkflowEntriesMixin:
         return False
 
 
-    def template_card_hint(self, observation: Observation) -> str:
-        """给视觉模型列出当前可见的模板卡片，供其在被拒后重新选择。"""
-        cards = self._template_cards(observation)
-        if not cards:
-            return ""
-        names = []
-        for node in cards[:6]:
-            label = (node.content_desc or node.text or "").strip()
-            center = node.bounds.center
-            names.append(f"{label or '模板卡片'}({center[0]},{center[1]})")
-        return "当前福利页可见的推荐模板卡片：" + "、".join(names)
-
     def _same_template_row_action(self, observation: Observation) -> Node | None:
         """返回“做同款”任务行同一水平带内的“做同款”按钮。
 

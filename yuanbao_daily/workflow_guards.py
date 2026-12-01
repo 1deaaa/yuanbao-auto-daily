@@ -11,6 +11,7 @@ from typing import Any
 from .constants import (
     EXTRA_TASK_FORBIDDEN_MARKERS,
     PACKAGE_NAME,
+    REWARD_DISMISS_LIMIT_PER_PHASE,
     TASK_STEPS,
     TEXT_TASKS,
     VISUAL_NAVIGATION_TOOLS,
@@ -43,8 +44,14 @@ class WorkflowGuardsMixin:
             or observation.stage != "welfare"
         ):
             return None
+        attempts = int(self.substate.get("reward_dismissals", 0))
+        if attempts >= REWARD_DISMISS_LIMIT_PER_PHASE:
+            # 像素探测可能把普通福利页误判成奖励遮罩。同一阶段抢占有限次后
+            # 必须让真正的业务动作继续，否则会形成“收奖励→导航→再收奖励”循环。
+            return None
         dismiss_reward = getattr(self.executor, "_dismiss_reward_popup", None)
         if callable(dismiss_reward) and dismiss_reward(observation):
+            self.substate["reward_dismissals"] = attempts + 1
             # 奖励遮罩关闭动画期间，WebView 无障碍树可能短暂被识别为 app；
             # 保留福利上下文，让下一次观测按 WelfareWebActivity 归一回 welfare。
             setattr(self.executor, "_welfare_context", True)
@@ -63,7 +70,17 @@ class WorkflowGuardsMixin:
             report_args = (
                 args
                 if self.config.force_all_daily_tasks
-                else self._merge_local_report(args, observation)
+                else self._merge_local_report(
+                    args,
+                    observation,
+                    catalog_scrolled=bool(
+                        getattr(
+                            self.executor,
+                            "_welfare_task_catalog_scrolled",
+                            False,
+                        )
+                    ),
+                )
             )
             result = self._parse_report(
                 report_args, observation

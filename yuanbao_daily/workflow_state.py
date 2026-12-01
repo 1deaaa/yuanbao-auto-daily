@@ -9,6 +9,7 @@ from .constants import (
     DAILY_ABILITY_RULE_NAME,
     DAILY_ABILITY_RULE_VERSION,
     DAILY_ABILITY_UNAVAILABLE_EVIDENCE,
+    DAILY_ABILITY_UNCONFIRMED_EVIDENCE,
     DAILY_TASK_MODE_ABILITY_STATION,
     TASK_ENTRY_ROW_MARKERS,
     TASK_LABELS,
@@ -105,14 +106,22 @@ class WorkflowStateMixin:
                 )
             self.state_restored = True
         saved_ability_unavailable = state.get("daily_ability_unavailable")
+        saved_ability_unavailable_evidence = state.get(
+            "daily_ability_unavailable_evidence"
+        )
         if (
             not self.daily_ability_done
             and saved_ability_unavailable is True
-            and state.get("daily_ability_unavailable_evidence")
-            == DAILY_ABILITY_UNAVAILABLE_EVIDENCE
+            and saved_ability_unavailable_evidence
+            in {
+                DAILY_ABILITY_UNAVAILABLE_EVIDENCE,
+                DAILY_ABILITY_UNCONFIRMED_EVIDENCE,
+            }
         ):
             self.daily_ability_unavailable = True
-            self.daily_ability_unavailable_evidence = DAILY_ABILITY_UNAVAILABLE_EVIDENCE
+            self.daily_ability_unavailable_evidence = (
+                saved_ability_unavailable_evidence
+            )
             self.state_restored = True
         saved_targets = state.get("task_targets")
         if isinstance(saved_targets, dict):
@@ -278,18 +287,6 @@ class WorkflowStateMixin:
         """返回任务的目标次数；页面给出的口径优先于默认常量。"""
         return self.task_targets.get(key) or TASK_TARGET_COUNTS.get(key, 3)
 
-    def _advance_after_task(self) -> None:
-        """任务生成和奖励处理均成功后本地推进一次，避免重复请求视觉报告。"""
-        if self.target in TASK_LABELS:
-            current = self.progress.get(self.target) or 0
-            target = self._task_target(self.target)
-            self.progress[self.target] = min(target, current + 1)
-        if self.target == "same_template":
-            self.same_template_revealed = False
-        self._persist_task_state()
-        self._select_next()
-
-
     def _task_kind(self) -> str:
         return self.target or ""
 
@@ -305,7 +302,13 @@ class WorkflowStateMixin:
         report = parse_local_welfare_progress(observation)
         if report is None:
             return False
-        report = self._merge_local_report(report, observation)
+        report = self._merge_local_report(
+            report,
+            observation,
+            catalog_scrolled=bool(
+                getattr(self.executor, "_welfare_task_catalog_scrolled", False)
+            ),
+        )
         visible_count = report.get(self.target)
         # expected_count 是下一轮要做的次数（例如 1/4），不是任务完成阈值。
         # 页面已经显示 3/4 时不能把它误判为“任务已完成”而反复对账；
@@ -345,7 +348,12 @@ class WorkflowStateMixin:
             and self.daily_ability_unavailable_evidence
             == DAILY_ABILITY_UNAVAILABLE_EVIDENCE
         )
-        if not ability_completed and not ability_unavailable:
+        ability_unconfirmed = (
+            self.daily_ability_unavailable is True
+            and self.daily_ability_unavailable_evidence
+            == DAILY_ABILITY_UNCONFIRMED_EVIDENCE
+        )
+        if not ability_completed and not ability_unavailable and not ability_unconfirmed:
             return ToolResult(False, "主轮播卡尚未由页面状态确认‘已完成’")
         incomplete = [
             TASK_LABELS[key]
@@ -361,6 +369,16 @@ class WorkflowStateMixin:
         if self.phase != "complete":
             return ToolResult(False, "尚未完成元宝首页收尾导航")
         self.finished = True
+        if ability_unconfirmed:
+            if reward_unavailable:
+                return ToolResult(
+                    True,
+                    "今日固定任务已完成；能力站体验后主卡仍显示‘去体验’，未记为完成；QQ超级会员卡积分不足，已安全跳过兑换",
+                )
+            return ToolResult(
+                True,
+                "今日固定任务与奖品使用均已完成；能力站体验后主卡仍显示‘去体验’，未记为完成",
+            )
         if ability_unavailable:
             if reward_unavailable:
                 return ToolResult(

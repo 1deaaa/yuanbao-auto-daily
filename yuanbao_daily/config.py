@@ -131,7 +131,9 @@ class Config:
             raise AgentError(f"找不到时区：{timezone_name}") from exc
         test_image = _project_path(_first_env("TEST_IMAGE_PATH", default=DEFAULT_TEST_IMAGE))
         test_audio = _project_path(_first_env("TEST_AUDIO_PATH", default=DEFAULT_TEST_AUDIO))
-        prompt_path = _project_path(_first_env("PROMPT_PATH", default="每日任务提示词.md"))
+        prompt_path = _project_path(
+            _first_env("PROMPT_PATH", default="prompts/每日任务提示词.md")
+        )
         state_path = _project_path(_first_env("STATE_PATH", default=".yuanbao_daily_state.json"))
         config = cls(
             model_id=model_id,

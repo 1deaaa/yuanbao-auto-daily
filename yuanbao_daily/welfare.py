@@ -60,11 +60,29 @@ def is_daily_ability_experience_activity(observation: Observation) -> bool:
     return "home.v2.ybhomeactivityv2" not in activity
 
 
-def daily_ability_card_status(observation: Observation) -> str | None:
-    """从主轮播卡读取已完成/去体验状态，兼容顶部语音能力卡。"""
+def daily_ability_card_status(
+    observation: Observation, width: int = 0, height: int = 0
+) -> str | None:
+    """从主轮播卡读取已完成/去体验状态，兼容顶部语音能力卡。
+
+    传入真实屏幕尺寸时只认屏内节点；WebView 偶尔会保留离屏卡片的非零边界，
+    用节点最大边界推算屏幕会让这些残留节点落进固定坐标带，误判成可点击。
+    """
     visible = [node for node in observation.nodes if node.enabled and node.bounds.area > 0]
-    width = max(900, max((node.bounds.right for node in visible), default=0))
-    height = max(1600, max((node.bounds.bottom for node in visible), default=0))
+    if width <= 0:
+        width = max(900, max((node.bounds.right for node in visible), default=0))
+    if height <= 0:
+        height = max(1600, max((node.bounds.bottom for node in visible), default=0))
+    if width <= 0 or height <= 0:
+        return None
+    visible = [
+        node
+        for node in visible
+        if 0 <= node.bounds.left
+        and 0 <= node.bounds.top
+        and node.bounds.right <= width
+        and node.bounds.bottom <= height
+    ]
     candidates = [
         node
         for node in visible

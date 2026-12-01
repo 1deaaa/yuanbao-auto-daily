@@ -51,7 +51,17 @@ _EXTRA_TASK_TOOLS = frozenset(
 
 PHASE_ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     "navigate_welfare": frozenset({"report_tasks"}) | NAVIGATION_TOOLS,
-    "report": frozenset({"report_tasks"}) | NAVIGATION_TOOLS,
+    # 报告阶段只读页面或滚动，不允许盲点内容卡；点击模板卡会打开详情页，
+    # 让“目录不完整→点击→返回→再判断”形成死循环。
+    "report": frozenset(
+        {
+            "report_tasks",
+            "swipe",
+            "press_back",
+            "open_welfare",
+            "return_to_welfare",
+        }
+    ),
     "daily_ability": frozenset(DAILY_ABILITY_TOOLS) | NAVIGATION_TOOLS,
     "daily_ability_experience": _EXPERIENCE_TOOLS,
     "daily_ability_wait": frozenset({"wait_5s"}) | NAVIGATION_TOOLS,
@@ -92,7 +102,15 @@ PHASE_ALLOWED_TOOLS: dict[str, frozenset[str]] = {
 # 接管模式下通常开放全部工具；不可逆阶段仍保持最小集合，避免“自由决策”
 # 绕过商品/奖励核对。
 RESTRICTED_TAKEOVER_PHASES = frozenset(
-    {"exchange_confirm", "exchange_back", "use_confirm", "extra_tasks", "complete"}
+    {
+        "report",
+        "exchange_confirm",
+        "exchange_back",
+        "use_reward",
+        "use_confirm",
+        "extra_tasks",
+        "complete",
+    }
 )
 
 

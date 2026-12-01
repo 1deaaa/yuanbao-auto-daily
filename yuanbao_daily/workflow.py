@@ -99,8 +99,23 @@ class Workflow(
     extra_tasks_done: bool = False
     extra_task_notes: list[str] = field(default_factory=list)
 
-    def dispatch(self, name: str, args: dict[str, Any], observation: Observation) -> ToolResult:
+    def dispatch(
+        self,
+        name: str,
+        args: dict[str, Any],
+        observation: Observation,
+        model_allowed_tools: frozenset[str] | None = None,
+    ) -> ToolResult:
         """执行一个工具动作；前置条件与阶段约束由守卫层逐条判定。"""
+        # 工具表始终完整发送以保持请求前缀稳定；阶段白名单在这里做硬校验，
+        # 模型即使返回了未开放的工具也不会落到执行器。
+        if model_allowed_tools is not None and name not in model_allowed_tools:
+            allowed = "、".join(sorted(model_allowed_tools))
+            return ToolResult(
+                False,
+                f"当前阶段未开放工具 {name}，未执行任何操作；只允许：{allowed}",
+                {"stage": observation.stage, "disallowed_tool": True},
+            )
         dismissed = self._dismiss_reward_if_needed(name, observation)
         if dismissed is not None:
             return dismissed
@@ -179,7 +194,17 @@ class Workflow(
             report_args = (
                 args
                 if self.config.force_all_daily_tasks
-                else self._merge_local_report(args, observation)
+                else self._merge_local_report(
+                    args,
+                    observation,
+                    catalog_scrolled=bool(
+                        getattr(
+                            self.executor,
+                            "_welfare_task_catalog_scrolled",
+                            False,
+                        )
+                    ),
+                )
             )
             return self._parse_report(
                 report_args, observation

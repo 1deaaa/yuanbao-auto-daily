@@ -598,7 +598,9 @@ class ExecutorObservationMixin:
             return observation
         deadline = time.monotonic() + DAILY_ABILITY_VERIFY_PREPARE_TIMEOUT
         while time.monotonic() < deadline:
-            if daily_ability_card_status(observation) in {"已完成", "去体验"}:
+            if daily_ability_card_status(
+                observation, int(self.width), int(self.height)
+            ) in {"已完成", "去体验"}:
                 return observation
             if observation.nodes:
                 # 层级可读但主卡不在视口：滚回顶部再读一次。

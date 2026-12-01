@@ -12,6 +12,8 @@ from .constants import (
     DAILY_ABILITY_BUTTON_CHECK_LIMIT,
     DAILY_ABILITY_RULE_NAME,
     DAILY_ABILITY_UNAVAILABLE_EVIDENCE,
+    DAILY_ABILITY_UNCONFIRMED_EVIDENCE,
+    DAILY_ABILITY_UNCONFIRMED_LIMIT,
     DAILY_ABILITY_VERIFY_CHECK_LIMIT,
 )
 from .models import ToolResult
@@ -93,6 +95,27 @@ class WorkflowAbilityMixin:
             self._persist_task_state()
             self.phase = "report"
         elif card_status == "去体验":
+            self.daily_ability_verification_checks += 1
+            if self.daily_ability_verification_checks >= DAILY_ABILITY_UNCONFIRMED_LIMIT:
+                # 体验页已经返回但主卡连续多次仍显示“去体验”，继续重复只会
+                # 把整轮步数耗在能力站；保留未完成证据，先做其余固定任务。
+                self.daily_ability_unavailable = True
+                self.daily_ability_unavailable_evidence = (
+                    DAILY_ABILITY_UNCONFIRMED_EVIDENCE
+                )
+                self.daily_ability_verification_checks = 0
+                self._persist_task_state()
+                self.phase = "report"
+                self.substate = {}
+                print(
+                    "能力站体验后主卡仍显示‘去体验’，"
+                    "已停止重复尝试并继续其余固定每日任务"
+                )
+                return ToolResult(
+                    True,
+                    "能力站未确认完成；继续执行其余固定每日任务",
+                    {"stage": "welfare", "ability_unconfirmed": True},
+                )
             return ToolResult(
                 False,
                 "模型处理体验页面后主轮播卡仍显示‘去体验’，未将大任务记为完成",

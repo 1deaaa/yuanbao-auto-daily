@@ -24,8 +24,12 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
       - name: 安装依赖
-        run: python -m pip install -r requirements.txt
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install ruff
       - name: 运行单元测试
-        run: python -m unittest -v test_元宝每日任务.py
+        run: python -m unittest discover -s tests -v
+      - name: 静态检查
+        run: ruff check --select F401,F811,F821,F841,E9 yuanbao_daily tests 元宝每日任务.py
       - name: 编译检查
-        run: python -m py_compile 元宝每日任务.py 视觉安卓代理.py test_元宝每日任务.py
+        run: python -m compileall -q yuanbao_daily tests 元宝每日任务.py

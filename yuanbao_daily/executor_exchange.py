@@ -213,6 +213,31 @@ class ExecutorExchangeMixin:
         return points, cost
 
 
+    def _pixel_inside_large_card(
+        self, observation: Observation, x: int, y: int
+    ) -> bool:
+        """像素落在大尺寸可点击内容卡内时，不能当作奖励遮罩关闭按钮。
+
+        新版福利页的推荐模板卡也是大幅图片，亮色像素会触发旧的奖励探针，
+        点击后会误开模板详情。排除整屏容器，只拦截商品/模板这类内容卡。
+        """
+        screen_area = max(1, self.width * self.height)
+        for node in observation.nodes:
+            bounds = node.bounds
+            if not node.enabled or not node.clickable or bounds.area <= 0:
+                continue
+            if bounds.area < screen_area * 0.02 or bounds.area > screen_area * 0.45:
+                continue
+            if bounds.width < 250 or bounds.height < 250:
+                continue
+            if (
+                bounds.left <= x <= bounds.right
+                and bounds.top <= y <= bounds.bottom
+            ):
+                return True
+        return False
+
+
     def _dismiss_reward_popup(self, observation: Observation | None = None) -> bool:
         observation = observation or self.observe()
         reward_amount = any(
@@ -225,7 +250,9 @@ class ExecutorExchangeMixin:
             self._tap_node(text_button)
             time.sleep(2)
             return True
-        if reward_amount:
+        if reward_amount and not self._pixel_inside_large_card(
+            observation, self.width // 2, round(self.height * 0.71)
+        ):
             # 当前新版奖励遮罩会把绿色“开启签到提醒”暴露成通用 button；
             # 已读到奖励金额时优先关闭遮罩，避免误打开通知设置页。
             self._tap_point(self.width // 2, round(self.height * 0.71))
@@ -243,6 +270,8 @@ class ExecutorExchangeMixin:
             # 处理，否则会误点“开启签到提醒”并跳到通知设置页。
             x = self.width // 2
             close_y = round(self.height * 0.71)
+            if self._pixel_inside_large_card(observation, x, close_y):
+                return False
             close_pixel = png_pixel(observation.image, x, close_y)
             if close_pixel is not None and all(channel >= 240 for channel in close_pixel[:3]):
                 self._tap_point(x, close_y)
@@ -258,6 +287,8 @@ class ExecutorExchangeMixin:
         if in_welfare_surface:
             x = self.width // 2
             y = round(self.height * WELFARE_REWARD_BUTTON_Y_RATIO)
+            if self._pixel_inside_large_card(observation, x, y):
+                return False
             pixel = png_pixel(observation.image, x, y)
             if (
                 pixel is not None
@@ -514,11 +545,20 @@ class ExecutorExchangeMixin:
         product, button = found
         points = self._read_exchange_points(observation)
         cost = self._read_product_cost(observation, product)
-        if points is None:
-            if getattr(self, "visual_exchange_points_verified", False):
-                points = self.visual_exchange_points
-        if cost is None:
-            cost = self.visual_exchange_cost
+        if getattr(self, "visual_exchange_points_verified", False):
+            verified_points = getattr(self, "visual_exchange_points", None)
+            if isinstance(verified_points, int) and (
+                not isinstance(points, int) or points < verified_points
+            ):
+                # 商城滚动后顶部积分栏可能移出视口，本地会把其它数字误读成
+                # 积分。同轮已验证过的积分只会增加不会减少，取较大值避免
+                # 把足够的余额误判成不足而跳过兑换。
+                points = verified_points
+            verified_cost = getattr(self, "visual_exchange_cost", None)
+            if isinstance(verified_cost, int) and (
+                not isinstance(cost, int) or cost < verified_cost
+            ):
+                cost = verified_cost
         if points is None or cost is None:
             return self._result(
                 False,

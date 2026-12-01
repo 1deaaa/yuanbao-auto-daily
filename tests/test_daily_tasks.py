@@ -2,6 +2,7 @@ import ast
 import json
 import os
 import tempfile
+import time
 import unittest
 from dataclasses import replace
 from datetime import datetime
@@ -10,8 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-import 元宝每日任务 as task
-import 视觉安卓代理 as prototype
+import yuanbao_daily as task
 from yuanbao_daily.constants import (
     DAILY_ABILITY_BUTTON_CHECK_LIMIT,
     DAILY_ABILITY_UNAVAILABLE_EVIDENCE,
@@ -350,8 +350,8 @@ class 元宝任务测试(unittest.TestCase):
         executor.observe = Mock(side_effect=[detail, detail, ours])
         executor._collapse_expanded_input = Mock(return_value=False)
 
-        with patch("元宝每日任务.time.sleep"):
-            result = executor._navigate_to_ours_until(task.time.monotonic() + 10)
+        with patch("time.sleep"):
+            result = executor._navigate_to_ours_until(time.monotonic() + 10)
 
         self.assertEqual(result.stage, "ours")
         executor.device.input.assert_called_once_with("keyevent", "KEYCODE_BACK")
@@ -558,7 +558,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(side_effect=[chat, welfare])
         executor._go_to_ours = Mock(side_effect=AssertionError("不应绕行“我们”页"))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_welfare()
         self.assertEqual(result.stage, "welfare")
         self.assertEqual(calls, [("tap", "459", "1018")])
@@ -608,7 +608,7 @@ class 元宝任务测试(unittest.TestCase):
         executor.observe = Mock(side_effect=[chat, drawer, welfare])
         executor._go_to_ours = Mock(side_effect=AssertionError("新版不得绕行“我们”页"))
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_welfare()
 
         self.assertEqual(result.stage, "welfare")
@@ -703,7 +703,7 @@ class 元宝任务测试(unittest.TestCase):
             ]
         )
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._input_fixed_prompt(sheet)
 
         self.assertTrue(result.ok)
@@ -755,7 +755,7 @@ class 元宝任务测试(unittest.TestCase):
         executor._go_to_ours = Mock(return_value=ours)
         with (
             patch("yuanbao_daily.executor_navigation.WELFARE_RETURN_LINK_FALLBACK_DELAY", 0),
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             result = executor._go_to_welfare()
         self.assertEqual(result.stage, "welfare")
@@ -789,7 +789,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(side_effect=[nested, welfare])
         executor._go_to_ours = Mock(side_effect=AssertionError("详情页应直接返回福利页"))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_welfare()
         self.assertEqual(result.stage, "welfare")
         executor._go_to_ours.assert_not_called()
@@ -817,7 +817,7 @@ class 元宝任务测试(unittest.TestCase):
         executor.observe = Mock(side_effect=[nested_one, nested_two, welfare])
         executor._go_to_ours = Mock(side_effect=AssertionError("不应绕行首页"))
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_welfare()
 
         self.assertEqual(result.stage, "welfare")
@@ -831,7 +831,7 @@ class 元宝任务测试(unittest.TestCase):
     def test_配置和北京时间调度(self):
         config = self.配置()
         self.assertEqual(config.model_id, "gemini-3.5-flash-lite")
-        self.assertEqual(config.reasoning_effort, "high")
+        self.assertEqual(config.reasoning_effort, "xhigh")
         self.assertEqual(config.run_time, "00:05")
         self.assertEqual(config.timezone_name, "Asia/Shanghai")
         self.assertEqual(config.card_name, "QQ超级会员3天卡")
@@ -943,7 +943,7 @@ class 元宝任务测试(unittest.TestCase):
                     valid_xml,
                 ],
             ) as adb,
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             self.assertEqual(device.ui_dump(), valid_xml.decode())
         self.assertEqual(adb.call_args_list[0].args[:4], ("shell", "rm", "-f", "/sdcard/auto_daily_ui.xml"))
@@ -967,7 +967,7 @@ class 元宝任务测试(unittest.TestCase):
                     valid_xml,
                 ],
             ) as adb,
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             self.assertEqual(device.ui_dump(), valid_xml.decode())
         self.assertEqual(adb.call_count, 4)
@@ -1009,7 +1009,7 @@ class 元宝任务测试(unittest.TestCase):
             ui_dump=Mock(side_effect=[empty_tree, task_tree]),
         )
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             observation = executor.observe()
 
         self.assertEqual(observation.stage, "welfare")
@@ -1037,7 +1037,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(return_value=task_list)
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.prepare_welfare_task_report(top)
             again = executor.prepare_welfare_task_report(result)
 
@@ -1074,7 +1074,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(return_value=partial)
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.prepare_welfare_task_report(partial)
 
         self.assertIs(result, partial)
@@ -1199,7 +1199,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(return_value=task_list)
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.prepare_welfare_task_report(top)
 
         self.assertEqual(result.image, task_list.image)
@@ -1330,7 +1330,7 @@ class 元宝任务测试(unittest.TestCase):
         executor.observe = Mock(return_value=welfare)
 
         with (
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             result = executor._open_daily_ability({"button_visible": True}, welfare)
 
@@ -1490,6 +1490,89 @@ class 元宝任务测试(unittest.TestCase):
             self.assertEqual(workflow.phase, "report")
             saved = task.read_daily_state(config.state_path)
             self.assertEqual(saved["daily_ability_rule_version"], task.DAILY_ABILITY_RULE_VERSION)
+
+    def test_能力站连续去体验后停止尝试并继续固定任务(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "verify_daily_ability"
+        welfare = task.Observation(
+            b"", "", "", (), "WebBrowserActivity", "welfare"
+        )
+
+        for _ in range(task.DAILY_ABILITY_UNCONFIRMED_LIMIT - 1):
+            result = workflow.dispatch(
+                "verify_daily_ability", {"card_status": "去体验"}, welfare
+            )
+            self.assertFalse(result.ok)
+            self.assertEqual(workflow.phase, "verify_daily_ability")
+
+        result = workflow.dispatch(
+            "verify_daily_ability", {"card_status": "去体验"}, welfare
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(workflow.phase, "report")
+        self.assertTrue(workflow.daily_ability_unavailable)
+        self.assertEqual(
+            workflow.daily_ability_unavailable_evidence,
+            task.DAILY_ABILITY_UNCONFIRMED_EVIDENCE,
+        )
+        self.assertFalse(workflow.daily_ability_done)
+
+    def test_报告阶段不向模型开放盲点工具(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "report"
+
+        tools = workflow.preferred_model_tools()
+
+        self.assertIn("report_tasks", tools)
+        self.assertIn("swipe", tools)
+        self.assertNotIn("tap", tools)
+
+    def test_滚动后目录不完整时按当前页面任务继续(self):
+        executor = 假执行器()
+        executor._welfare_task_catalog_scrolled = True
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "report"
+        workflow.daily_ability_done = True
+        observation = task.Observation(
+            b"", "", "",
+            (
+                task.Node(
+                    "当日凌晨0点更新任务", "", "", "android.widget.TextView",
+                    False, True, task.Bounds(40, 900, 800, 940),
+                ),
+                task.Node(
+                    "问元宝任意问题，已完成 0/3", "", "", "android.widget.TextView",
+                    False, True, task.Bounds(40, 1000, 800, 1050),
+                ),
+                task.Node(
+                    "做同款模板，已完成 2/3", "", "", "android.widget.TextView",
+                    False, True, task.Bounds(40, 1100, 800, 1150),
+                ),
+            ),
+            "WebBrowserActivity",
+            "welfare",
+        )
+
+        result = workflow.dispatch(
+            "report_tasks",
+            {
+                "available_tasks": ["question", "same_template"],
+                "question": 0,
+                "same_template": 2,
+            },
+            observation,
+        )
+
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(workflow.phase, "open_target")
+        self.assertEqual(workflow.target, "question")
+        self.assertEqual(workflow.progress["same_template"], 2)
+        self.assertIn("writing", workflow.skipped_tasks)
+        self.assertIn("image", workflow.skipped_tasks)
+        self.assertIn("photo_question", workflow.skipped_tasks)
 
     def test_主卡点击后即记录体验已启动但不视为完成(self):
         class 福利执行器(假执行器):
@@ -1680,7 +1763,7 @@ class 元宝任务测试(unittest.TestCase):
         with (
             patch.object(device, "ui_dump", side_effect=task.AgentError("空根节点")),
             patch.object(device, "adb", side_effect=[windows, b""]) as adb,
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             self.assertTrue(device.dismiss_android_warning())
         self.assertEqual(adb.call_args_list[0].args[:4], ("shell", "dumpsys", "window", "windows"))
@@ -1704,7 +1787,7 @@ class 元宝任务测试(unittest.TestCase):
                 ],
             ) as adb,
             patch.object(device, "dismiss_android_warning", return_value=False),
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             device.wait_app_ready("com.tencent.hunyuan.app.chat", timeout=1)
         self.assertEqual(adb.call_count, 6)
@@ -1720,7 +1803,7 @@ class 元宝任务测试(unittest.TestCase):
                     b"Active default network: 100\nCapabilities: INTERNET&VALIDATED\n",
                 ],
             ) as adb,
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             device.wait_network_ready(timeout=2, poll_interval=0)
         self.assertEqual(adb.call_count, 2)
@@ -1789,7 +1872,7 @@ class 元宝任务测试(unittest.TestCase):
                 "adb",
                 return_value=b"Active default network: 100\nCapabilities: INTERNET\n",
             ),
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
             self.assertRaisesRegex(task.AgentError, "默认网络未就绪"),
         ):
             device.wait_network_ready(timeout=0, poll_interval=0)
@@ -1959,7 +2042,7 @@ class 元宝任务测试(unittest.TestCase):
         workflow.reconcile_return_to_welfare.return_value = False
         workflow.reconcile_visible_progress.return_value = False
         workflow.task_catalog_signature.return_value = ()
-        workflow.dispatch.side_effect = lambda *args: (
+        workflow.dispatch.side_effect = lambda *args, **kwargs: (
             setattr(workflow, "finished", True) or task.ToolResult(True, "完成")
         )
         executor = Mock()
@@ -1993,7 +2076,7 @@ class 元宝任务测试(unittest.TestCase):
         model = Mock()
 
         # 让本轮执行一次动作后即完成，验证动作来源与模型调用次数。
-        workflow.dispatch.side_effect = lambda name, args, obs: (
+        workflow.dispatch.side_effect = lambda name, args, obs, **kwargs: (
             setattr(workflow, "finished", True) or task.ToolResult(True, "已点击")
         )
         self.assertTrue(task.run_task_loop(self.配置(), executor, workflow, model))
@@ -2087,8 +2170,8 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(side_effect=[empty_home, ours])
         clock = iter([0, 9, 10])
-        with patch("元宝每日任务.time.monotonic", side_effect=lambda: next(clock)), patch(
-            "元宝每日任务.time.sleep"
+        with patch("time.monotonic", side_effect=lambda: next(clock)), patch(
+            "time.sleep"
         ):
             result = executor._navigate_to_ours_until(30)
         self.assertIs(result, ours)
@@ -2118,7 +2201,7 @@ class 元宝任务测试(unittest.TestCase):
                 executor.observe = Mock(return_value=home)
                 executor._manual_blocker = Mock(return_value=None)
 
-                result = executor._navigate_to_ours_until(task.time.monotonic() + 5)
+                result = executor._navigate_to_ours_until(time.monotonic() + 5)
 
                 self.assertIs(result, home)
                 executor._manual_blocker.assert_called_once_with(home)
@@ -2347,7 +2430,7 @@ class 元宝任务测试(unittest.TestCase):
                     b"Starting: Intent { cmp=com.example.test/.MainActivity }",
                 ],
             ) as adb,
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             device.launch_app("com.example.test")
         self.assertEqual(adb.call_count, 2)
@@ -2387,7 +2470,7 @@ class 元宝任务测试(unittest.TestCase):
                     b"Starting: Intent { cmp=com.example.test/.MainActivity }",
                 ],
             ) as adb,
-            patch("元宝每日任务.time.sleep"),
+            patch("time.sleep"),
         ):
             device.launch_app("com.example.test")
         self.assertEqual(adb.call_count, 3)
@@ -2420,7 +2503,7 @@ class 元宝任务测试(unittest.TestCase):
             ]
         )
         executor.observe = Mock(side_effect=lambda: next(observations))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_ours()
         self.assertEqual(result.stage, "ours")
         self.assertEqual(calls, [("tap", "639", "1284")])
@@ -2464,7 +2547,7 @@ class 元宝任务测试(unittest.TestCase):
             ]
         )
         executor.observe = Mock(side_effect=lambda: next(observations))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_ours()
         self.assertEqual(result.stage, "ours")
         self.assertEqual(calls, [("tap", "838", "196"), ("tap", "767", "1540")])
@@ -2526,7 +2609,7 @@ class 元宝任务测试(unittest.TestCase):
             ]
         )
         executor.observe = Mock(side_effect=lambda: next(observations))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_ours()
         self.assertEqual(result.stage, "ours")
         self.assertEqual(calls, [("keyevent", "KEYCODE_BACK"), ("tap", "865", "1430")])
@@ -2557,7 +2640,7 @@ class 元宝任务测试(unittest.TestCase):
             ]
         )
         executor.observe = Mock(side_effect=lambda: next(observations))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_ours()
         self.assertEqual(result.stage, "ours")
         self.assertEqual(calls, [("tap", "767", "1540")])
@@ -2581,8 +2664,8 @@ class 元宝任务测试(unittest.TestCase):
         observations = iter([nested] * 7 + [ours])
         executor.observe = Mock(side_effect=lambda: next(observations))
         clock = iter(range(0, 40))
-        with patch("元宝每日任务.time.monotonic", side_effect=lambda: next(clock)), patch(
-            "元宝每日任务.time.sleep"
+        with patch("time.monotonic", side_effect=lambda: next(clock)), patch(
+            "time.sleep"
         ):
             result = executor._go_to_ours()
         self.assertEqual(result.stage, "ours")
@@ -2607,8 +2690,8 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(side_effect=[nested] * 16 + [ours])
         clock = iter(range(0, 80))
-        with patch("元宝每日任务.time.monotonic", side_effect=lambda: next(clock)), patch(
-            "元宝每日任务.time.sleep"
+        with patch("time.monotonic", side_effect=lambda: next(clock)), patch(
+            "time.sleep"
         ):
             result = executor._navigate_to_ours_until(40)
         self.assertEqual(result.stage, "ours")
@@ -2623,7 +2706,7 @@ class 元宝任务测试(unittest.TestCase):
             "com.tencent.hunyuan.app.chat/com.tencent.yuanbao.mp.components.websdk.ext.ui.WebBrowserActivity",
             "app",
         )
-        with patch("元宝每日任务.time.monotonic", return_value=4):
+        with patch("time.monotonic", return_value=4):
             result = task.ToolExecutor._welfare_webview_observation(observation, 0)
         self.assertIsNotNone(result)
         self.assertEqual(result.stage, "welfare")
@@ -2682,7 +2765,7 @@ class 元宝任务测试(unittest.TestCase):
             ]
         )
         executor.observe = Mock(side_effect=lambda: next(observations))
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._go_to_ours()
         self.assertEqual(result.stage, "ours")
         self.assertEqual(
@@ -2728,8 +2811,8 @@ class 元宝任务测试(unittest.TestCase):
             "ours",
         )
         executor.observe = Mock(side_effect=[chat, chat, ours_page])
-        with patch("元宝每日任务.time.sleep"):
-            result = executor._navigate_to_ours_until(task.time.monotonic() + 10)
+        with patch("time.sleep"):
+            result = executor._navigate_to_ours_until(time.monotonic() + 10)
         self.assertEqual(result.stage, "ours")
         self.assertEqual(
             calls,
@@ -3875,7 +3958,6 @@ class 元宝任务测试(unittest.TestCase):
 
         self.assertIsNone(workflow._resolve_same_template_tap(args, observation))
         self.assertEqual(args, {"x": 198, "y": 1248})
-        self.assertIn("萌萌大头照", workflow.template_card_hint(observation))
 
     def test_趣问元宝按四次目标推进(self):
         """趣问元宝卡片的进度是 (x/4)，目标次数不能沿用 3 次上限。"""
@@ -4364,7 +4446,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(side_effect=[chat, camera, picker, chat])
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._ensure_picker_image()
 
         self.assertTrue(result.ok)
@@ -4384,7 +4466,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(return_value=observation)
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._ensure_picker_image()
 
         self.assertFalse(result.ok)
@@ -4580,7 +4662,7 @@ class 元宝任务测试(unittest.TestCase):
         with patch(
             "yuanbao_daily.executor_content.png_pixel",
             return_value=(43, 53, 57, 255),
-        ), patch("元宝每日任务.time.sleep"):
+        ), patch("time.sleep"):
             result = executor._open_daily_ability(
                 {"button_visible": False}, observation
             )
@@ -4893,31 +4975,6 @@ class 元宝任务测试(unittest.TestCase):
         self.assertRegex(prompt_retry, r"^.+\?$")
         self.assertNotIn("question-", prompt_retry)
         self.assertRegex(prompt_retry, r"[A-Za-z ]+\?")
-
-    def test_趣问每轮先新建空白对话(self):
-        executor = task.ToolExecutor.__new__(task.ToolExecutor)
-        executor.width, executor.height = 1080, 1600
-        executor.prompt_variant = "question-2-runabc"
-        calls = []
-        executor.device = SimpleNamespace(input=lambda *args: calls.append(args))
-        parent = task.Node(
-            "", "", "", "android.view.View", True, True,
-            task.Bounds(988, 85, 1029, 126),
-        )
-        marker = task.Node(
-            "", "新建对话", "", "android.widget.ImageView", False, True,
-            task.Bounds(988, 85, 1029, 126),
-        )
-        before = task.Observation(
-            b"", "", "", (parent, marker), "YBHomeActivityV2", "chat"
-        )
-        after = task.Observation(b"", "", "", (), "YBHomeActivityV2", "chat")
-        executor.observe = Mock(return_value=after)
-
-        result = executor._start_new_question_chat(before)
-
-        self.assertIs(result, after)
-        self.assertEqual(calls, [("tap", "1008", "105")])
 
     def test_趣问元宝目标次数按页面口径读取(self):
         """卡片进度是 (0/3) 或 (0/4)，目标次数必须以页面为准。"""
@@ -5280,7 +5337,7 @@ class 元宝任务测试(unittest.TestCase):
         executor.observe = Mock(side_effect=[overlay, template])
         executor.prepare_daily_ability_experience_navigation()
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("tap", {"x": 506, "y": 1375})
 
         self.assertTrue(result.ok)
@@ -5304,7 +5361,7 @@ class 元宝任务测试(unittest.TestCase):
         executor.observe = Mock(side_effect=[welfare, welfare])
         executor.prepare_daily_ability_experience_navigation()
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("tap", {"x": 500, "y": 1400})
 
         self.assertTrue(result.ok)
@@ -5325,7 +5382,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor._foreground_label_covering_tap = Mock(return_value=None)
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute(
                 "long_press", {"x": 506, "y": 1375, "duration_ms": 2500}
             )
@@ -5964,7 +6021,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(side_effect=[welfare, chat])
         executor._observe_after_entry_tap = Mock(return_value=chat)
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("tap", {"x": 450, "y": 1100})
         self.assertTrue(result.ok)
         self.assertEqual(result.data["stage"], "chat")
@@ -6091,7 +6148,7 @@ class 元宝任务测试(unittest.TestCase):
         executor.device = SimpleNamespace(input=lambda *args: calls.append(args))
         observation = task.Observation(b"png", "", "", (), "WebBrowserActivity", "welfare")
         with patch("yuanbao_daily.executor_exchange.png_pixel", return_value=(30, 220, 126, 255)):
-            with patch("元宝每日任务.time.sleep"):
+            with patch("time.sleep"):
                 self.assertTrue(executor._dismiss_reward_popup(observation))
         self.assertEqual(calls, [("tap", "450", "1136")])
 
@@ -6114,7 +6171,7 @@ class 元宝任务测试(unittest.TestCase):
             "welfare",
         )
         with patch("yuanbao_daily.executor_exchange.png_pixel", return_value=(0, 253, 131, 255)) as pixel:
-            with patch("元宝每日任务.time.sleep"):
+            with patch("time.sleep"):
                 self.assertTrue(executor._dismiss_reward_popup(observation))
 
         self.assertEqual(
@@ -6134,7 +6191,7 @@ class 元宝任务测试(unittest.TestCase):
             "app",
         )
         with patch("yuanbao_daily.executor_exchange.png_pixel", return_value=(30, 220, 126, 255)):
-            with patch("元宝每日任务.time.sleep"):
+            with patch("time.sleep"):
                 self.assertTrue(executor._dismiss_reward_popup(observation))
         self.assertEqual(calls, [("tap", "450", "1136")])
 
@@ -6153,9 +6210,47 @@ class 元宝任务测试(unittest.TestCase):
             return (9, 10, 10, 255)
 
         with patch("yuanbao_daily.executor_exchange.png_pixel", side_effect=pixel):
-            with patch("元宝每日任务.time.sleep"):
+            with patch("time.sleep"):
                 self.assertTrue(executor._dismiss_reward_popup(observation))
         self.assertEqual(calls, [("tap", "540", "1136")])
+
+    def test_奖励像素探针不点击大尺寸模板卡片(self):
+        executor = task.ToolExecutor.__new__(task.ToolExecutor)
+        executor.width, executor.height = 1080, 1600
+        calls = []
+        executor.device = SimpleNamespace(input=lambda *args: calls.append(args))
+        observation = task.Observation(
+            b"png", "", "",
+            (
+                task.Node(
+                    "", "", "", "android.view.View", True, True,
+                    task.Bounds(360, 760, 730, 1160),
+                ),
+            ),
+            "WelfareWebActivity",
+            "welfare",
+        )
+        with patch("yuanbao_daily.executor_exchange.png_pixel", return_value=(255, 255, 255, 255)):
+            with patch("time.sleep"):
+                self.assertFalse(executor._dismiss_reward_popup(observation))
+        self.assertEqual(calls, [])
+
+    def test_奖励遮罩同阶段最多抢占两次(self):
+        executor = 假执行器()
+        executor._dismiss_reward_popup = Mock(return_value=True)
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "verify_daily_ability"
+        workflow.substate["reward_dismissals"] = task.REWARD_DISMISS_LIMIT_PER_PHASE
+        observation = task.Observation(
+            b"png", "", "", (), "WebBrowserActivity", "welfare"
+        )
+
+        result = workflow._dismiss_reward_if_needed(
+            "verify_daily_ability", observation
+        )
+
+        self.assertIsNone(result)
+        executor._dismiss_reward_popup.assert_not_called()
 
     def test_任务入口前先收下延迟奖励且不误执行原点击(self):
         executor = 假执行器()
@@ -6211,7 +6306,7 @@ class 元宝任务测试(unittest.TestCase):
         self.assertFalse(workflow.finished)
 
     def test_视觉操作员提示词包含固定主卡及做同款规则(self):
-        prompt_path = Path(__file__).with_name("每日任务提示词.md")
+        prompt_path = task.ROOT / "prompts" / "每日任务提示词.md"
         prompt = task.load_prompt(prompt_path)
 
         self.assertIn("只点击主卡固定位置显示的“去体验”", prompt)
@@ -6293,6 +6388,45 @@ class 元宝任务测试(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertTrue(workflow.substate["entry_clicked"])
         self.assertEqual(executor.calls, [("tap", {"x": 50, "y": 30})])
+
+    def test_兑换阶段本地误读低积分时回退到已验证读数(self):
+        executor = task.ToolExecutor.__new__(task.ToolExecutor)
+        executor.config = self.配置()
+        executor.width, executor.height = 1080, 1600
+        executor.reward_card_name = "QQ超级会员3天卡"
+        executor.visual_exchange_points = 40700
+        executor.visual_exchange_cost = 30000
+        executor.visual_exchange_points_verified = True
+        executor.reward_unavailable = False
+        executor.exchange_confirmed = False
+        executor._recover_exchange_state = Mock(return_value=None)
+        executor._has_exchange_success = Mock(return_value=False)
+        executor._write_state = Mock()
+        executor._tap_node = Mock()
+        executor._has_evidence = Mock(return_value=True)
+        executor.exchange_product_evidence = Mock(return_value=(True, False))
+        observation = task.Observation(
+            b"", "", "", (), "WelfareWebActivity", "exchange"
+        )
+        executor.observe = Mock(return_value=observation)
+        product = task.Node(
+            "QQ超级会员3天卡", "", "", "android.widget.TextView", False, True,
+            task.Bounds(40, 700, 500, 760),
+        )
+        button = task.Node(
+            "兑换", "", "", "android.widget.Button", True, True,
+            task.Bounds(700, 800, 900, 860),
+        )
+        executor._find_card_and_button = Mock(return_value=(product, button))
+        executor._read_exchange_points = Mock(return_value=10000)
+        executor._read_product_cost = Mock(return_value=30000)
+
+        result = executor._redeem_card()
+
+        self.assertTrue(result.ok, result.message)
+        self.assertFalse(executor.reward_unavailable)
+        executor._tap_node.assert_called_once_with(button)
+        executor._write_state.assert_not_called()
 
     def test_兑换成功仅刷新积分时用扣款证据确认(self):
         """新版商城不显示成功文案时，积分从 39700 变 9700 仍是有效成功证据。"""
@@ -6633,7 +6767,7 @@ class 元宝任务测试(unittest.TestCase):
         executor._go_to_welfare = Mock(return_value=welfare)
         executor._dismiss_reward_popup = Mock(return_value=False)
         executor.observe = Mock(side_effect=[welfare, exchange])
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._open_exchange()
         self.assertTrue(result.ok)
         self.assertEqual(result.data.get("stage"), "exchange")
@@ -6667,7 +6801,7 @@ class 元宝任务测试(unittest.TestCase):
         executor._go_to_welfare = Mock(return_value=hidden)
         executor._dismiss_reward_popup = Mock(return_value=False)
         executor.observe = Mock(side_effect=[hidden, visible, exchange])
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._open_exchange()
         self.assertTrue(result.ok)
         self.assertEqual(result.data.get("stage"), "exchange")
@@ -6691,7 +6825,7 @@ class 元宝任务测试(unittest.TestCase):
         executor._go_to_welfare = Mock(return_value=empty)
         executor._dismiss_reward_popup = Mock(return_value=False)
         executor.observe = Mock(side_effect=[empty, visible, exchange])
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._open_exchange()
         self.assertTrue(result.ok)
         self.assertNotIn(("swipe", "450", "448", "450", "1376", "500"), taps)
@@ -6854,7 +6988,7 @@ class 元宝任务测试(unittest.TestCase):
                 task.Observation(b"", "", "", (exact,), "", "writing"),
             ]
         )
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._input_fixed_prompt(
                 task.Observation(b"", "", "", (stale,), "", "writing")
             )
@@ -7001,7 +7135,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         writing = task.Observation(b"", "", "", (input_node, submit), "", "writing")
         executor.observe = Mock(return_value=writing)
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("send_message", {})
         self.assertFalse(result.ok)
         self.assertFalse(executor.pending_generation)
@@ -7038,7 +7172,7 @@ class 元宝任务测试(unittest.TestCase):
             side_effect=[input_observation, input_observation, sent_observation]
         )
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("send_message", {})
 
         self.assertTrue(result.ok)
@@ -7088,7 +7222,7 @@ class 元宝任务测试(unittest.TestCase):
             side_effect=[sheet, sheet, clean, clean, clean, sent_observation]
         )
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("send_message", {})
 
         self.assertTrue(result.ok)
@@ -7142,7 +7276,7 @@ class 元宝任务测试(unittest.TestCase):
         )
         executor.observe = Mock(return_value=sheet)
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("send_message", {})
 
         self.assertFalse(result.ok)
@@ -7170,7 +7304,7 @@ class 元宝任务测试(unittest.TestCase):
         closed = task.Observation(b"", "", "", (), "YBHomeActivityV2", "chat")
         executor.observe = Mock(side_effect=[sheet, sheet, closed, closed])
 
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._dismiss_chat_attachment_sheet(sheet)
 
         self.assertTrue(result)
@@ -7373,7 +7507,7 @@ class 元宝任务测试(unittest.TestCase):
         welfare = task.Observation(b"", "", "", (), web, "welfare")
         executor.observe = Mock(return_value=welfare)
         executor._welfare_context = False
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor._input_fixed_prompt(
                 task.Observation(b"", "", "", nodes, web, "activity")
             )
@@ -7394,7 +7528,7 @@ class 元宝任务测试(unittest.TestCase):
         welfare = task.Observation(b"", "", "", (), web, "welfare")
         executor.observe = Mock(return_value=welfare)
         executor._welfare_context = False
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             after = executor._close_activity_page(
                 task.Observation(b"", "", "", nodes, web, "activity")
             )
@@ -7476,6 +7610,59 @@ class 元宝任务测试(unittest.TestCase):
         model.next_tool.assert_called_once()
         self.assertIsNone(model.next_tool.call_args.kwargs["allowed_tools"])
 
+    def test_接管刚进入时至少保持两步VLM决策(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "daily_ability_experience"
+        workflow.enter_takeover("能力体验页返回失败")
+        model = Mock()
+        model.next_tool.return_value = ("tap", {"x": 60, "y": 60}, "call-1")
+        loop = task.TaskLoop(self.配置(), executor, workflow, model)
+        observation = task.Observation(
+            b"", "", "",
+            (),
+            "com.tencent.hunyuan.app.chat/com.tencent.yb.module.creation.template.AITemplateDetailActivity",
+            "app",
+        )
+
+        loop._select_action(observation, 1)
+        self.assertTrue(workflow.takeover)
+        self.assertEqual(workflow.takeover_steps, 1)
+        loop._select_action(observation, 2)
+        self.assertTrue(workflow.takeover)
+        self.assertEqual(workflow.takeover_steps, 2)
+        self.assertEqual(model.next_tool.call_count, 2)
+
+    def test_本地失败进入接管后保留连续失败计数(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.local_failure_streak = 1
+
+        workflow.enter_takeover("本地步骤连续失败", preserve_failure_streak=True)
+
+        self.assertTrue(workflow.takeover)
+        self.assertEqual(workflow.local_failure_streak, 1)
+
+    def test_接管成功动作且本地可用后才交回快路径(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "daily_ability_experience"
+        workflow.enter_takeover("能力体验页返回失败")
+        workflow.takeover_steps = task.VLM_TAKEOVER_MIN_STEPS
+        model = Mock()
+        model.next_tool.return_value = ("tap", {"x": 60, "y": 60}, "call-1")
+        loop = task.TaskLoop(self.配置(), executor, workflow, model)
+        loop.recent_attempts = [
+            {"tool": "tap", "ok": True, "message": "已点击", "stage": "app"}
+        ]
+        observation = task.Observation(
+            b"", "", "", (), "AITemplateDetailActivity", "app"
+        )
+
+        loop._select_action(observation, 3)
+
+        self.assertFalse(workflow.takeover)
+
     def test_接管中从任务页返回福利页重新对账(self):
         class 返回执行器(假执行器):
             def execute(self, name, args):
@@ -7498,6 +7685,38 @@ class 元宝任务测试(unittest.TestCase):
         self.assertTrue(result.ok)
         self.assertEqual(workflow.phase, "report")
         self.assertTrue(workflow.progress_refresh_pending)
+
+    def test_使用奖励接管不开放兑换确认工具(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "use_reward"
+        workflow.enter_takeover("奖品记录页漂移")
+
+        tools = workflow.takeover_allowed_tools()
+
+        self.assertIn("use_bound_reward", tools)
+        self.assertIn("swipe", tools)
+        self.assertNotIn("confirm_exchange", tools)
+
+    def test_模型调用未开放工具时直接拒绝不执行(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "use_reward"
+        observation = task.Observation(
+            b"", "", "", (), "PrizeActivity", "prize_records"
+        )
+
+        result = workflow.dispatch(
+            "confirm_exchange",
+            {"product_name": "QQ超级会员3天卡", "target_visible": True},
+            observation,
+            model_allowed_tools=frozenset({"use_bound_reward", "swipe"}),
+        )
+
+        self.assertFalse(result.ok)
+        self.assertIn("未开放工具", result.message)
+        self.assertTrue(result.data.get("disallowed_tool"))
+        self.assertEqual(executor.calls, [])
 
     def test_接管预算耗尽后明确失败(self):
         executor = 假执行器()
@@ -8156,7 +8375,7 @@ class 元宝任务测试(unittest.TestCase):
         executor._ensure_picker_image = Mock(
             return_value=task.ToolResult(True, "已重新选择图片", {"stage": "photo_preview"})
         )
-        with patch("元宝每日任务.time.sleep"):
+        with patch("time.sleep"):
             result = executor.execute("confirm_image", {})
         self.assertTrue(result.ok)
         executor._ensure_picker_image.assert_called_once()
@@ -8263,7 +8482,7 @@ class 元宝任务测试(unittest.TestCase):
             model._with_retries(rejected_request, "视觉模型调用")
         self.assertEqual(len(calls), 1)
 
-    def test_视觉请求保留同轮历史但只发送最新截图(self):
+    def test_同一页面复用截图并保留动作历史(self):
         class 请求记录器:
             def __init__(self):
                 self.calls = []
@@ -8291,7 +8510,7 @@ class 元宝任务测试(unittest.TestCase):
             model = task.VisionModel(self.配置())
         observations = [
             task.Observation(
-                f"png-{index}".encode(),
+                b"png-same",
                 f"xml-{index}",
                 f"ui-{index}",
                 (),
@@ -8321,27 +8540,277 @@ class 元宝任务测试(unittest.TestCase):
         self.assertEqual(recorder.calls[0]["tool_choice"], "auto")
         self.assertEqual(recorder.calls[1]["tool_choice"], "auto")
         self.assertEqual(
-            recorder.calls[0]["extra_body"], {"reasoning_effort": "high"}
+            recorder.calls[0]["extra_body"], {"reasoning_effort": "xhigh"}
         )
-        self.assertEqual(recorder.calls[1]["extra_body"], {"reasoning_effort": "high"})
+        self.assertEqual(recorder.calls[1]["extra_body"], {"reasoning_effort": "xhigh"})
         self.assertIn("协议兼容说明", first[0]["content"])
         self.assertNotIn("phase=0", first[0]["content"])
-        self.assertNotIn("ui-0", json.dumps(second[1:-1], ensure_ascii=False))
-        self.assertFalse(
-            any(
-                isinstance(message.get("content"), list)
-                and any(block.get("type") == "image_url" for block in message["content"])
-                for message in second[1:-1]
-            )
-        )
-        self.assertTrue(
-            any(block.get("type") == "image_url" for block in second[-1]["content"])
-        )
-        self.assertNotIn("上一动作执行结果", second[-1]["content"][0]["text"])
+
+        def image_blocks(messages):
+            return [
+                block
+                for message in messages
+                if isinstance(message.get("content"), list)
+                for block in message["content"]
+                if block.get("type") == "image_url"
+            ]
+
+        self.assertEqual(len(image_blocks(first)), 1)
+        self.assertEqual(len(image_blocks(second)), 1)
+        self.assertEqual(len(image_blocks(third)), 1)
+        self.assertIn("ui-0", second[1]["content"][0]["text"])
+        self.assertIn("ui-1", second[-1]["content"])
+        self.assertIn("截图与上一轮相同", second[-1]["content"])
+        self.assertIn("编排器已执行该动作；结果", second[-2]["content"])
         self.assertEqual(
             json.dumps(second[:4], ensure_ascii=False, sort_keys=True),
             json.dumps(third[:4], ensure_ascii=False, sort_keys=True),
         )
+
+    def test_同页状态未变化时不重复发送上下文和UI(self):
+        class 请求记录器:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, **kwargs):
+                self.calls.append(kwargs)
+                call = SimpleNamespace(
+                    id=f"call-{len(self.calls)}",
+                    function=SimpleNamespace(name="wait_5s", arguments="{}"),
+                )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(tool_calls=[call], content=None)
+                        )
+                    ]
+                )
+
+        recorder = 请求记录器()
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=recorder))
+        )
+        with patch("yuanbao_daily.vision.OpenAI", return_value=fake_client):
+            model = task.VisionModel(self.配置())
+        observation = task.Observation(
+            b"png-same", "", "ui-very-large-shared", (), "Activity", "welfare"
+        )
+        for index in range(2):
+            _, _, call_id = model.next_tool(
+                observation, "phase=same"
+            )
+            model.record_tool_result(
+                call_id, task.ToolResult(True, f"result-{index}")
+            )
+
+        status = recorder.calls[1]["messages"][-1]["content"]
+        self.assertIn("编排状态与上一轮相同", status)
+        self.assertIn("无障碍层级与上一轮相同", status)
+        self.assertNotIn("phase=same", status)
+        self.assertNotIn("ui-very-large-shared", status)
+        self.assertIn("ui-very-large-shared", json.dumps(
+            recorder.calls[0]["messages"], ensure_ascii=False
+        ))
+
+    def test_页面变化时归档旧页并只保留当前截图(self):
+        class 请求记录器:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, **kwargs):
+                self.calls.append(kwargs)
+                call = SimpleNamespace(
+                    id=f"call-{len(self.calls)}",
+                    function=SimpleNamespace(name="wait_5s", arguments="{}"),
+                )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(tool_calls=[call], content=None)
+                        )
+                    ]
+                )
+
+        recorder = 请求记录器()
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=recorder))
+        )
+        with patch("yuanbao_daily.vision.OpenAI", return_value=fake_client):
+            model = task.VisionModel(self.配置())
+        for index, suffix in enumerate(("a", "b", "c")):
+            observation = task.Observation(
+                f"png-{suffix}".encode(),
+                f"xml-{suffix}",
+                f"ui-{suffix}",
+                (),
+                f"Activity/{suffix}",
+                "welfare",
+            )
+            name, _, call_id = model.next_tool(observation, f"phase={suffix}")
+            self.assertEqual(name, "wait_5s")
+            model.record_tool_result(
+                call_id, task.ToolResult(True, f"result-{suffix}")
+            )
+
+        first, second, third = [item["messages"] for item in recorder.calls]
+        self.assertEqual([item["role"] for item in first], ["system", "user"])
+        self.assertEqual(
+            [item["role"] for item in second], ["system", "user", "user"]
+        )
+        self.assertEqual(
+            [item["role"] for item in third],
+            ["system", "user", "user", "user"],
+        )
+        archive = second[1]["content"]
+        self.assertIn("历史页面 1 摘要", archive)
+        self.assertIn("截图已省略", archive)
+        self.assertIn("result-a", archive)
+        self.assertNotIn("ui-a", archive)
+        self.assertIn("ui-b", second[2]["content"][0]["text"])
+
+        def image_count(messages):
+            return sum(
+                1
+                for message in messages
+                if isinstance(message.get("content"), list)
+                for block in message["content"]
+                if block.get("type") == "image_url"
+            )
+
+        self.assertEqual(image_count(first), 1)
+        self.assertEqual(image_count(second), 1)
+        self.assertEqual(image_count(third), 1)
+
+        def common_prefix(left, right):
+            count = 0
+            while (
+                count < min(len(left), len(right))
+                and left[count] == right[count]
+            ):
+                count += 1
+            return count
+
+        self.assertEqual(common_prefix(first, second), 1)
+        self.assertEqual(common_prefix(second, third), 2)
+
+    def test_无动作页面不进入历史归档(self):
+        class 请求记录器:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, **kwargs):
+                self.calls.append(kwargs)
+                call = SimpleNamespace(
+                    id=f"call-{len(self.calls)}",
+                    function=SimpleNamespace(name="wait_5s", arguments="{}"),
+                )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(tool_calls=[call], content=None)
+                        )
+                    ]
+                )
+
+        recorder = 请求记录器()
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=recorder))
+        )
+        with patch("yuanbao_daily.vision.OpenAI", return_value=fake_client):
+            model = task.VisionModel(self.配置())
+        first = task.Observation(
+            b"png-loading", "", "ui-loading", (), "Activity/loading", "welfare"
+        )
+        second = task.Observation(
+            b"png-welfare", "", "ui-welfare", (), "Activity/welfare", "welfare"
+        )
+        model.next_tool(first, "phase=loading")
+        model.next_tool(second, "phase=welfare")
+
+        self.assertEqual(model.history, [])
+        self.assertEqual(
+            [item["role"] for item in recorder.calls[1]["messages"]],
+            ["system", "user"],
+        )
+
+    def test_跨阶段请求保持完整工具表和稳定历史前缀(self):
+        class 请求记录器:
+            def __init__(self):
+                self.calls = []
+
+            def __call__(self, **kwargs):
+                self.calls.append(kwargs)
+                call = SimpleNamespace(
+                    id=f"call-{len(self.calls)}",
+                    function=SimpleNamespace(name="wait_5s", arguments="{}"),
+                )
+                return SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            message=SimpleNamespace(tool_calls=[call], content=None)
+                        )
+                    ]
+                )
+
+        recorder = 请求记录器()
+        fake_client = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=recorder))
+        )
+        with patch("yuanbao_daily.vision.OpenAI", return_value=fake_client):
+            model = task.VisionModel(self.配置())
+        tool_sets = [
+            task.DAILY_ABILITY_TOOLS,
+            task.VISUAL_NAVIGATION_TOOLS,
+            frozenset({"report_tasks"}),
+            None,
+        ]
+        for index, allowed_tools in enumerate(tool_sets):
+            observation = task.Observation(
+                f"png-{index}".encode(),
+                f"xml-{index}",
+                f"ui-{index}",
+                (),
+                f"Activity/{index}",
+                "welfare",
+            )
+            name, args, call_id = model.next_tool(
+                observation,
+                f"phase={index}",
+                allowed_tools=allowed_tools,
+            )
+            self.assertEqual((name, args), ("wait_5s", {}))
+            model.record_tool_result(
+                call_id, task.ToolResult(True, f"result-{index}")
+            )
+
+        for call in recorder.calls:
+            self.assertEqual(call["tools"], task.TOOL_DEFINITIONS)
+            self.assertEqual(call["tool_choice"], "auto")
+            self.assertEqual(
+                call["messages"][0]["content"],
+                recorder.calls[0]["messages"][0]["content"],
+            )
+        for index, allowed_tools in enumerate(tool_sets):
+            last_text = recorder.calls[index]["messages"][-1]["content"][0]["text"]
+            if allowed_tools is None:
+                self.assertNotIn("当前阶段只允许使用这些工具：", last_text)
+            else:
+                self.assertIn("当前阶段只允许使用这些工具：", last_text)
+                for name in allowed_tools:
+                    self.assertIn(name, last_text)
+        for index in range(1, len(recorder.calls)):
+            previous = recorder.calls[index - 1]["messages"]
+            current = recorder.calls[index]["messages"]
+            common = 0
+            while (
+                common < min(len(previous), len(current))
+                and previous[common] == current[common]
+            ):
+                common += 1
+            # 上一轮请求除最后一条当前观测外，系统提示和已归档页面都应
+            # 完整出现在下一轮请求的前缀里。
+            expected_common = len(previous) - 1
+            self.assertEqual(common, expected_common)
 
     def test_阶段错误后可强制唯一工具(self):
         class 请求记录器:
@@ -8416,7 +8885,14 @@ class 元宝任务测试(unittest.TestCase):
         )
         self.assertEqual(
             [item["function"]["name"] for item in recorder.calls[0]["tools"]],
-            ["report_tasks"],
+            [
+                item["function"]["name"]
+                for item in task.TOOL_DEFINITIONS
+            ],
+        )
+        self.assertIn(
+            "当前阶段只允许使用这些工具：report_tasks",
+            recorder.calls[0]["messages"][-1]["content"][0]["text"],
         )
 
     def test_能力站阶段向模型提供固定主卡点击和体验接管工具(self):
@@ -8459,56 +8935,15 @@ class 元宝任务测试(unittest.TestCase):
         self.assertTrue(args["button_visible"])
         self.assertEqual(
             {entry["function"]["name"] for entry in recorder.calls[0]["tools"]},
-            set(task.DAILY_ABILITY_TOOLS),
+            {
+                entry["function"]["name"]
+                for entry in task.TOOL_DEFINITIONS
+            },
         )
-
-    def test_通用原型请求保留压缩历史(self):
-        class 请求记录器:
-            def __init__(self):
-                self.calls = []
-
-            def __call__(self, **kwargs):
-                self.calls.append(kwargs)
-                return SimpleNamespace(
-                    choices=[
-                        SimpleNamespace(
-                            message=SimpleNamespace(
-                                content='{"action":"wait","seconds":1}'
-                            )
-                        )
-                    ]
-                )
-
-        recorder = 请求记录器()
-        client = SimpleNamespace(
-            chat=SimpleNamespace(completions=SimpleNamespace(create=recorder))
-        )
-        history = []
-        first = prototype.ask_model(
-            client, "test-model", b"png-1", "ui-1", "测试目标", (750, 1333), history
-        )
-        prototype.append_history(history, 1, "ui-1", first)
-        second = prototype.ask_model(
-            client, "test-model", b"png-2", "ui-2", "测试目标", (750, 1333), history
-        )
-        self.assertEqual(first, second)
-        self.assertEqual(
-            [item["role"] for item in recorder.calls[1]["messages"]],
-            ["system", "user", "assistant", "user", "user"],
-        )
-        self.assertEqual(
-            recorder.calls[0]["messages"][0]["content"],
-            recorder.calls[1]["messages"][0]["content"],
-        )
-        self.assertNotIn("ui-1", json.dumps(recorder.calls[1]["messages"][1:-1]))
-        self.assertFalse(
-            any(
-                isinstance(message.get("content"), list)
-                and any(block.get("type") == "image_url" for block in message["content"])
-                for message in recorder.calls[1]["messages"][1:-1]
-            )
-        )
-
+        last_text = recorder.calls[0]["messages"][-1]["content"][0]["text"]
+        self.assertIn("当前阶段只允许使用这些工具", last_text)
+        for name in task.DAILY_ABILITY_TOOLS:
+            self.assertIn(name, last_text)
 
 if __name__ == "__main__":
     unittest.main()

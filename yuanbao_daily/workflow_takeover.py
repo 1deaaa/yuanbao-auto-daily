@@ -33,7 +33,9 @@ class WorkflowTakeoverMixin:
         ):
             self.exit_takeover("阶段或目标已推进")
 
-    def enter_takeover(self, reason: str) -> None:
+    def enter_takeover(
+        self, reason: str, *, preserve_failure_streak: bool = False
+    ) -> None:
         if self.takeover:
             return
         self.takeover = True
@@ -41,7 +43,8 @@ class WorkflowTakeoverMixin:
         self.takeover_target = self.target
         self.takeover_reason = reason[:400]
         self.takeover_steps = 0
-        self.local_failure_streak = 0
+        if not preserve_failure_streak:
+            self.local_failure_streak = 0
         print(
             f"进入 VLM 接管（阶段={self.phase}，目标={self.target or '无'}）：{reason[:160]}"
         )
@@ -69,7 +72,8 @@ class WorkflowTakeoverMixin:
             and self.local_failure_streak >= LOCAL_FAILURE_TAKEOVER_THRESHOLD
         ):
             self.enter_takeover(
-                f"本地步骤连续失败 {self.local_failure_streak} 次：{message}"
+                f"本地步骤连续失败 {self.local_failure_streak} 次：{message}",
+                preserve_failure_streak=True,
             )
             return True
         return False
@@ -98,7 +102,9 @@ class WorkflowTakeoverMixin:
             "先依据最新截图判断页面，再只调用一个工具。可以使用导航工具"
             "（tap/swipe/press_back/open_welfare/return_to_welfare）或当前阶段允许的业务工具；"
             "如果页面已经回到福利中心，可以调用 report_tasks 重新对账；"
-            "如果任务页已经变化，按截图完成当前任务所需步骤，不要停留在旧子步骤上。\n"
+            "如果任务页已经变化，按截图完成当前任务所需步骤，不要停留在旧子步骤上。"
+            "如果最近一次 return_to_welfare 或 press_back 没有离开当前页面，不要原样重复："
+            "先看截图里是否有左上角返回/关闭控件、未关闭的浮层或生成结果页，再换一种方式逐层退出。\n"
             "兑换安全：目标只有 QQ 超级会员 3 天卡。任何 QQ 音乐/绿钻/黄钻或其它会员卡都必须"
             "立即放弃并返回商城；确认页必须明确显示目标卡，否则调用 press_back，绝不能点确认。\n"
             f"{history}"

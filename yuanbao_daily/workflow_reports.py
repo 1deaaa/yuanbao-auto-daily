@@ -59,13 +59,40 @@ class WorkflowReportsMixin:
 
     @staticmethod
     def _merge_local_report(
-        args: dict[str, Any], observation: Observation
+        args: dict[str, Any],
+        observation: Observation,
+        catalog_scrolled: bool = False,
     ) -> dict[str, Any]:
         """以福利页当前任务计数校准视觉报告。"""
         new_welfare_page = is_new_welfare_page(observation)
         local_report = merge_supplemental_task_progress(
             observation, parse_local_welfare_progress(observation)
         )
+        if (
+            new_welfare_page
+            and catalog_scrolled
+            and observation.nodes
+            and not has_complete_new_welfare_task_catalog(observation, local_report)
+        ):
+            # 有界滚动后仍不是旧版完整目录：以当前页面实际可见的任务为准，
+            # 不再强行补回写作/拍题/P图。任务改版时否则会永远报告“目录不完整”。
+            merged = dict(args)
+            available = args.get("available_tasks")
+            merged_available = list(available) if isinstance(available, list) else []
+            if local_report is not None:
+                local_available = local_report.get("available_tasks")
+                if isinstance(local_available, list):
+                    merged_available.extend(local_available)
+                for key in TASK_ORDER:
+                    value = local_report.get(key)
+                    if isinstance(value, int):
+                        merged[key] = value
+            merged["available_tasks"] = list(
+                dict.fromkeys(
+                    value for value in merged_available if value in TASK_ORDER
+                )
+            )
+            return merged
         if local_report is None:
             if new_welfare_page:
                 # 空树时保留新版固定三项；模型只有在当前截图确有进度时才能
@@ -175,18 +202,36 @@ class WorkflowReportsMixin:
                 and not observation.nodes
                 and getattr(self.executor, "_welfare_task_catalog_scrolled", False)
             )
+            catalog_scrolled = bool(
+                getattr(self.executor, "_welfare_task_catalog_scrolled", False)
+            )
+            reported_available = args.get("available_tasks")
+            has_reported_tasks = (
+                isinstance(reported_available, list) and bool(reported_available)
+            )
             if (
                 new_welfare_page
                 and not complete_catalog
                 and not empty_catalog_scrolled
-                and not (
-                    self.config.force_all_daily_tasks
-                    and getattr(self.executor, "_welfare_task_catalog_scrolled", False)
-                )
+                and not catalog_scrolled
             ):
                 return ToolResult(
                     False,
                     "新版每日任务目录尚未完整显示；先滚动到写作、拍题和P图任务及其进度后再报告",
+                    {"stage": "welfare", "visual_replan": True},
+                )
+            if (
+                new_welfare_page
+                and catalog_scrolled
+                and not complete_catalog
+                and not has_reported_tasks
+                and not self.config.force_all_daily_tasks
+            ):
+                # 有界滚动后页面仍不提供旧版固定目录时，必须至少读到当前可见
+                # 任务，不能把“读不到”直接当成全部任务缺席。
+                return ToolResult(
+                    False,
+                    "已滚动福利页但仍未读到任何每日任务，请按当前截图报告实际可见任务",
                     {"stage": "welfare", "visual_replan": True},
                 )
             if self.config.force_all_daily_tasks:

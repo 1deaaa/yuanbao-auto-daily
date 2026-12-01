@@ -25,6 +25,7 @@ from .constants import (
     STABLE_MISSING_TASK_SCROLLS,
     VISUAL_NAVIGATION_TOOLS,
     VISUAL_REPLAN_MAX_ATTEMPTS,
+    VLM_TAKEOVER_MIN_STEPS,
 )
 from .errors import AgentError, ModelAccessError, RetryLimitExceeded
 from .executor import ToolExecutor
@@ -56,6 +57,8 @@ class Action:
     use_local_action: bool = False
     visual_navigation: bool = False
     context: str = ""
+    # 模型动作携带当轮允许集合；本地动作保持 None，避免误伤本地配方。
+    allowed_tools: frozenset[str] | None = None
 
 
 class TaskLoop:
@@ -180,7 +183,7 @@ class TaskLoop:
         workflow = self.workflow
         observation = self.executor.observe()
         if workflow.phase == "daily_ability":
-            local_card_status = daily_ability_card_status(observation)
+            local_card_status = self._daily_ability_status(observation)
             if local_card_status == "已完成":
                 workflow.daily_ability_done = True
                 workflow.daily_ability_evidence = DAILY_ABILITY_RULE_NAME
@@ -300,6 +303,14 @@ class TaskLoop:
         self.last_visual_action = None
         self.previous_state, self.previous_action = current_state, None
 
+    def _daily_ability_status(self, observation: Observation) -> str | None:
+        """用真实屏幕尺寸读取能力主卡，避免离屏残留节点落进坐标带。"""
+        return daily_ability_card_status(
+            observation,
+            int(getattr(self.executor, "width", 0) or 0),
+            int(getattr(self.executor, "height", 0) or 0),
+        )
+
     def _select_action(self, observation: Observation, step: int) -> Action:
         """决定本轮动作：本地可验证时走快路径，否则交给 VLM。"""
         workflow = self.workflow
@@ -313,13 +324,23 @@ class TaskLoop:
             takeover = True
         if takeover:
             # 页面已经回到预期且本地步骤重新适用时，尽快退出接管以省请求。
+            # 但接管刚进入时必须给模型连续两步，并且最近一步确实成功；
+            # 否则会立刻退回同一个失败动作，接管形同虚设。
             expected = workflow.expected_tool(observation)
             local_ready = (
                 expected is None
                 or expected not in LOCAL_DETERMINISTIC_TOOLS
                 or workflow.deterministic_step_applicable(expected, observation)
             )
-            if not drift and local_ready:
+            last_vlm_ok = bool(
+                self.recent_attempts and self.recent_attempts[-1].get("ok") is True
+            )
+            if (
+                workflow.takeover_steps >= VLM_TAKEOVER_MIN_STEPS
+                and not drift
+                and local_ready
+                and last_vlm_ok
+            ):
                 workflow.exit_takeover("页面已恢复且本地步骤适用")
                 takeover = False
                 recovering = getattr(workflow, "recovering", False) is True
@@ -393,7 +414,7 @@ class TaskLoop:
         if forced_tool == "verify_daily_ability":
             # 主卡状态是固定位置的明确文案，本地能读出时直接确认；
             # 读不到才让视觉模型补充。
-            local_card_status = daily_ability_card_status(observation)
+            local_card_status = self._daily_ability_status(observation)
             if local_card_status in {"已完成", "去体验"}:
                 print(f"主轮播卡状态本地读出：{local_card_status}")
                 return Action(
@@ -423,13 +444,22 @@ class TaskLoop:
         self, observation: Observation, prompt_context: str, action_context: str
     ) -> Action:
         """让视觉模型在当前阶段的合理工具集内自主选择下一步。"""
+        allowed_tools = self.workflow.preferred_model_tools()
         name, args, call_id = self.model.next_tool(
             observation,
             prompt_context,
             forced_tool=None,
-            allowed_tools=self.workflow.preferred_model_tools(),
+            allowed_tools=allowed_tools,
         )
-        return Action(name, args, call_id, False, False, action_context)
+        return Action(
+            name,
+            args,
+            call_id,
+            False,
+            False,
+            action_context,
+            allowed_tools=allowed_tools,
+        )
 
     def _select_takeover_action(self, observation: Observation, step: int) -> Action:
         """接管模式：模型按最新截图连续多步自由决策。"""
@@ -453,13 +483,22 @@ class TaskLoop:
             f"{workflow.context(observation)}\n{workflow.takeover_hint()}\n"
             f"{self._recent_attempts_text()}"
         )
+        allowed_tools = workflow.takeover_allowed_tools()
         name, args, call_id = self.model.next_tool(
             observation,
             context,
             forced_tool=None,
-            allowed_tools=workflow.takeover_allowed_tools(),
+            allowed_tools=allowed_tools,
         )
-        return Action(name, args, call_id, False, False, context)
+        return Action(
+            name,
+            args,
+            call_id,
+            False,
+            False,
+            context,
+            allowed_tools=allowed_tools,
+        )
 
     def _select_exchange_confirm_action(
         self, observation: Observation, context: str
@@ -472,13 +511,22 @@ class TaskLoop:
             "或无法确认商品名称，必须调用 press_back 返回商城；"
             "绝对不要点击通用确认按钮，也不要尝试其他商品。"
         )
+        allowed_tools = self.workflow.preferred_model_tools()
         name, args, call_id = self.model.next_tool(
             observation,
             confirm_context,
             forced_tool=None,
-            allowed_tools=self.workflow.preferred_model_tools(),
+            allowed_tools=allowed_tools,
         )
-        return Action(name, args, call_id, False, False, context)
+        return Action(
+            name,
+            args,
+            call_id,
+            False,
+            False,
+            context,
+            allowed_tools=allowed_tools,
+        )
 
     def _recent_attempts_text(self) -> str:
         if not self.recent_attempts:
@@ -545,12 +593,20 @@ class TaskLoop:
             forced_tool=None,
             allowed_tools=allowed_visual_tools,
         )
-        return Action(name, args, call_id, False, visual_navigation, context)
+        return Action(
+            name,
+            args,
+            call_id,
+            False,
+            visual_navigation,
+            context,
+            allowed_tools=allowed_visual_tools,
+        )
 
     def _select_ability_action(self, observation: Observation, context: str) -> Action:
         """能力站阶段：主卡状态能本地读出时直接点击，否则问模型。"""
         workflow = self.workflow
-        local_card_status = daily_ability_card_status(observation)
+        local_card_status = self._daily_ability_status(observation)
         if local_card_status == "已完成":
             workflow.daily_ability_done = True
             workflow.daily_ability_evidence = DAILY_ABILITY_RULE_NAME
@@ -584,7 +640,9 @@ class TaskLoop:
                 ability_context,
                 allowed_tools=DAILY_ABILITY_TOOLS,
             )
-            return Action(name, args, call_id)
+            return Action(
+                name, args, call_id, allowed_tools=DAILY_ABILITY_TOOLS
+            )
         print(f"主轮播卡本地读出状态：{local_card_status}，直接点击")
         visible = [
             node
@@ -633,7 +691,12 @@ class TaskLoop:
             experience_context,
             allowed_tools=DAILY_ABILITY_EXPERIENCE_TOOLS,
         )
-        return Action(name, args, call_id)
+        return Action(
+            name,
+            args,
+            call_id,
+            allowed_tools=DAILY_ABILITY_EXPERIENCE_TOOLS,
+        )
 
     def _select_extra_task_action(
         self, observation: Observation, context: str
@@ -664,13 +727,22 @@ class TaskLoop:
             "如果还要继续做，done=false 并在 remaining_tasks 列出剩余任务。"
             "excluded_tasks 填因邀请/外部影响而跳过的任务。"
         )
+        allowed_tools = workflow.preferred_model_tools()
         name, args, call_id = self.model.next_tool(
             observation,
             extra_context,
             forced_tool=None,
-            allowed_tools=workflow.preferred_model_tools(),
+            allowed_tools=allowed_tools,
         )
-        return Action(name, args, call_id, False, False, extra_context)
+        return Action(
+            name,
+            args,
+            call_id,
+            False,
+            False,
+            extra_context,
+            allowed_tools=allowed_tools,
+        )
 
     def _apply_result(
         self,
@@ -689,7 +761,9 @@ class TaskLoop:
         # “同画面重复动作”拦截。
         if (getattr(workflow, "recovering", False) is True
             or getattr(workflow, "takeover", False) is True):
-            result = workflow.dispatch(name, args, observation)
+            result = workflow.dispatch(
+                name, args, observation, model_allowed_tools=action.allowed_tools
+            )
         elif repeated_action_is_stuck(
             name,
             signature,
@@ -699,7 +773,9 @@ class TaskLoop:
         ):
             result = ToolResult(False, "页面状态未变化且重复同一动作，已拒绝循环点击")
         else:
-            result = workflow.dispatch(name, args, observation)
+            result = workflow.dispatch(
+                name, args, observation, model_allowed_tools=action.allowed_tools
+            )
 
         self.recent_attempts.append(
             {

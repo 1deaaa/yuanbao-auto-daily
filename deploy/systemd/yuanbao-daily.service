@@ -7,11 +7,10 @@ StartLimitBurst=5
 
 [Service]
 Type=oneshot
-WorkingDirectory=%h/auto-daily
+WorkingDirectory=%h/yuanbao-auto-daily
 Environment=PYTHONUNBUFFERED=1
-Environment=HTTPS_PROXY=http://127.0.0.1:7897
-EnvironmentFile=%h/auto-daily/.env
-ExecStart=%h/auto-daily/.venv/bin/python %h/auto-daily/元宝每日任务.py --once
+EnvironmentFile=%h/yuanbao-auto-daily/.env
+ExecStart=%h/yuanbao-auto-daily/.venv/bin/python -m yuanbao_daily --once
 TimeoutStartSec=infinity
 # Type=oneshot 仅在失败时重试，成功后不会常驻运行。
 Restart=on-failure

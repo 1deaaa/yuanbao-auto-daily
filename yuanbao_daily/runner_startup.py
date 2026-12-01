@@ -170,7 +170,14 @@ def _navigate_to_welfare(
                 allowed_tools=VISUAL_NAVIGATION_TOOLS,
             )
             action_source = "视觉模型"
-        result = workflow.dispatch(name, args, navigation_observation)
+        result = workflow.dispatch(
+            name,
+            args,
+            navigation_observation,
+            model_allowed_tools=(
+                VISUAL_NAVIGATION_TOOLS if call_id is not None else None
+            ),
+        )
         if call_id is None:
             model.record_local_tool_result(
                 name, args, navigation_observation, navigation_context, result

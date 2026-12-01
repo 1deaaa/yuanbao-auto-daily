@@ -17,7 +17,7 @@ DEFAULT_BASE_URL = "http://localhost:7860/v1"
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 
-DEFAULT_REASONING_EFFORT = "high"
+DEFAULT_REASONING_EFFORT = "xhigh"
 
 
 REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max"})
@@ -32,10 +32,10 @@ DEFAULT_RUN_TIME = "00:05"
 DEFAULT_TEST_PROMPT = "What is 2 plus 2? Reply with just the number."
 
 
-DEFAULT_TEST_IMAGE = str(ROOT / "测试题目.png")
+DEFAULT_TEST_IMAGE = str(ROOT / "assets" / "测试题目.png")
 
 
-DEFAULT_TEST_AUDIO = str(ROOT / "语音测试.wav")
+DEFAULT_TEST_AUDIO = str(ROOT / "assets" / "语音测试.wav")
 
 
 PACKAGE_NAME = "com.tencent.hunyuan.app.chat"
@@ -109,9 +109,6 @@ RETRYABLE_SAME_STATE_TOOLS = LOCAL_DETERMINISTIC_TOOLS | {"wait_5s"}
 
 
 VISUAL_NAVIGATION_TOOLS = frozenset({"tap", "swipe", "press_back"})
-
-
-VISUAL_EXCHANGE_TOOLS = VISUAL_NAVIGATION_TOOLS | frozenset({"report_exchange"})
 
 
 DAILY_ABILITY_TOOLS = frozenset(
@@ -196,6 +193,12 @@ VISUAL_REPLAN_MAX_ATTEMPTS = 8
 # 页面已经偏离阶段预期时，不再让本地配方反复重试；立即交给 VLM 接管。
 # 接管不是“一次自由动作”，而是在预算内连续多步按最新截图决策。
 VLM_TAKEOVER_STEP_LIMIT = 18
+
+
+# 接管刚进入时至少让 VLM 连续决策两步，并且最近一步确实成功，才允许交回
+# 本地快路径。否则会出现“刚进入接管就退出、下一轮又执行同一个失败动作”的
+# 死循环，最终在本地重试上限处误报失败。
+VLM_TAKEOVER_MIN_STEPS = 2
 
 
 # 固定任务完成后，再给新增任务一个有界巡查窗口。新增任务由视觉模型
@@ -431,6 +434,20 @@ DAILY_ABILITY_BUTTON_CHECK_LIMIT = 12
 
 
 DAILY_ABILITY_VERIFY_CHECK_LIMIT = 8
+
+
+# 体验页已经返回、但主卡连续多次仍显示“去体验”时，不再无限重复。
+# 这通常意味着页面没有真正完成体验或主卡状态未回写；记下未确认证据后
+# 继续执行其余固定每日任务，避免把整轮步数耗在能力站。
+DAILY_ABILITY_UNCONFIRMED_LIMIT = 3
+
+
+DAILY_ABILITY_UNCONFIRMED_EVIDENCE = "experience_returned_but_card_still_available"
+
+
+# 奖励遮罩探测是像素级的，可能在普通福利页误判。同一阶段最多抢占两次，
+# 之后必须让真正的业务动作继续，避免“收奖励→退回→再收奖励”死循环。
+REWARD_DISMISS_LIMIT_PER_PHASE = 2
 
 
 WELFARE_TASK_LIST_SCROLL_START_RATIO = 0.83

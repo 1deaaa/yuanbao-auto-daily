@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import base64
+import hashlib
 import json
 import time
 from typing import Any, Callable
@@ -57,7 +58,18 @@ class VisionModel:
             + '\n\n协议兼容说明：若当前端点不支持 tools，请只输出'
             + ' {"tool":"工具名","arguments":{}}；支持 tools 时仍只调用一个工具。'
         )
+        # history 只保存已完成页面的纯文本摘要；当前页面用一个 message 携带
+        # 唯一一张截图，同页后续请求只追加状态和动作日志。这样整个上一轮
+        # 请求都会成为下一轮的可缓存前缀，同时不会把历史截图反复计入上下文。
         self.history: list[dict[str, Any]] = []
+        self._epoch_messages: list[dict[str, Any]] = []
+        self._epoch_key: str | None = None
+        self._epoch_number = 0
+        self._epoch_context = ""
+        self._epoch_activity = ""
+        self._epoch_stage = ""
+        self._epoch_ui = ""
+        self._epoch_logs: list[str] = []
         self._pending_turn: dict[str, Any] | None = None
         self._turn_number = 0
 
@@ -65,7 +77,6 @@ class VisionModel:
         self,
         messages: list[dict[str, Any]],
         forced_tool: str | None = None,
-        allowed_tools: frozenset[str] | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {
             "model": self.config.model_id,
@@ -75,12 +86,10 @@ class VisionModel:
             "extra_body": {"reasoning_effort": self.config.reasoning_effort},
         }
         if self.tools_supported:
-            kwargs["tools"] = [
-                definition
-                for definition in TOOL_DEFINITIONS
-                if allowed_tools is None
-                or definition["function"]["name"] in allowed_tools
-            ]
+            # 工具表必须逐字节稳定：阶段限制写进最新 user 消息末尾，并由
+            # Workflow.dispatch 做硬校验；按阶段裁剪工具表会让每一阶段都
+            # 打断前缀缓存，固定前缀越用越短。
+            kwargs["tools"] = TOOL_DEFINITIONS
             # 仅在编排器发现阶段错误后强制该阶段唯一工具；正常请求保持 auto，避免改变缓存前缀。
             kwargs["tool_choice"] = (
                 {
@@ -134,6 +143,32 @@ class VisionModel:
         raise AgentError(f"{label}连续失败：{type(last).__name__ if last else '未知错误'}") from last
 
     @staticmethod
+    def _log_usage(response: Any) -> None:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return
+        prompt = getattr(usage, "prompt_tokens", None)
+        completion = getattr(usage, "completion_tokens", None)
+        details = getattr(usage, "prompt_tokens_details", None)
+        cached = (
+            details.get("cached_tokens")
+            if isinstance(details, dict)
+            else getattr(details, "cached_tokens", None)
+        )
+        if not isinstance(prompt, int) or prompt <= 0:
+            return
+        hit = (
+            f"{cached / prompt:.0%}"
+            if isinstance(cached, int) and cached >= 0
+            else "未知"
+        )
+        print(
+            f"视觉请求 token：prompt={prompt} "
+            f"cached={cached if isinstance(cached, int) else '未知'} "
+            f"命中={hit} completion={completion if isinstance(completion, int) else '未知'}"
+        )
+
+    @staticmethod
     def _result_json(result: ToolResult) -> str:
         payload = {"ok": result.ok, "message": result.message, **result.data}
         return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))[
@@ -150,23 +185,32 @@ class VisionModel:
         )
 
     @staticmethod
-    def _history_summary(context: str, observation: Observation, turn_number: int) -> str:
-        # 历史只保留编排状态和页面定位信息；截图、完整 UI 和可能的用户输入不回放。
-        summary = (
-            f"历史回合 {turn_number} 的观测摘要（仅作上下文，当前页面以最新截图为准）：\n"
-            f"编排状态：{context}\n"
-            f"Activity：{observation.activity or '(未知)'}\n"
-            f"页面阶段：{observation.stage or '(未知)'}"
+    def _allowed_tools_line(allowed_tools: frozenset[str] | None) -> str:
+        if allowed_tools is None:
+            return ""
+        names = [
+            definition["function"]["name"]
+            for definition in TOOL_DEFINITIONS
+            if definition["function"]["name"] in allowed_tools
+        ]
+        return (
+            "当前阶段只允许使用这些工具："
+            f"{'、'.join(names) or '（无）'}；调用其它工具会被拒绝，不会执行。\n"
         )
-        return summary[:MAX_HISTORY_SUMMARY_CHARS]
 
-    @staticmethod
-    def _current_observation(observation: Observation, context: str) -> dict[str, Any]:
+    @classmethod
+    def _current_observation(
+        cls,
+        observation: Observation,
+        context: str,
+        allowed_tools: frozenset[str] | None = None,
+    ) -> dict[str, Any]:
         user_text = (
-            "当前屏幕观测（这是本轮唯一的最新页面依据）：\n"
+            "当前页面首次观测（这是本页最新一张截图；同一页面期间不会重复发送截图）：\n"
             f"编排状态：{context}\n"
             f"当前 Activity：{observation.activity or '(未知)'}\n"
             f"当前页面阶段：{observation.stage or '(未知)'}\n"
+            f"{cls._allowed_tools_line(allowed_tools)}"
             "以下无障碍层级只作辅助，截图是最终依据：\n"
             f"{observation.ui or '(无可用层级信息)'}"
         )
@@ -184,6 +228,101 @@ class VisionModel:
             ],
         }
 
+    @classmethod
+    def _current_status(
+        cls,
+        observation: Observation,
+        context: str,
+        allowed_tools: frozenset[str] | None = None,
+        include_ui: bool = True,
+        include_context: bool = True,
+    ) -> dict[str, Any]:
+        user_text = "当前页面状态更新（截图与上一轮相同，沿用最近一张截图）：\n"
+        if include_context:
+            user_text += f"编排状态：{context}\n"
+        else:
+            user_text += "编排状态与上一轮相同。\n"
+        user_text += (
+            f"当前 Activity：{observation.activity or '(未知)'}\n"
+            f"当前页面阶段：{observation.stage or '(未知)'}\n"
+            f"{cls._allowed_tools_line(allowed_tools)}"
+        )
+        if include_ui:
+            user_text += (
+                "以下无障碍层级只作辅助，截图是最终依据：\n"
+                f"{observation.ui or '(无可用层级信息)'}"
+            )
+        else:
+            user_text += "无障碍层级与上一轮相同，不再重复；仍以最近一张截图和上述状态为准。"
+        return {"role": "user", "content": user_text}
+
+    def _begin_epoch(
+        self,
+        observation: Observation,
+        context: str,
+        allowed_tools: frozenset[str] | None,
+        image_key: str,
+    ) -> None:
+        self._epoch_number += 1
+        self._epoch_key = image_key
+        self._epoch_context = context
+        self._epoch_activity = observation.activity or "(未知)"
+        self._epoch_stage = observation.stage or "(未知)"
+        self._epoch_ui = observation.ui
+        self._epoch_logs = []
+        self._epoch_messages = [
+            self._current_observation(observation, context, allowed_tools)
+        ]
+
+    def _append_status(
+        self,
+        observation: Observation,
+        context: str,
+        allowed_tools: frozenset[str] | None,
+    ) -> None:
+        include_context = context != self._epoch_context
+        self._epoch_context = context
+        self._epoch_activity = observation.activity or "(未知)"
+        self._epoch_stage = observation.stage or "(未知)"
+        include_ui = observation.ui != self._epoch_ui
+        if include_ui:
+            self._epoch_ui = observation.ui
+        self._epoch_messages.append(
+            self._current_status(
+                observation,
+                context,
+                allowed_tools,
+                include_ui=include_ui,
+                include_context=include_context,
+            )
+        )
+
+    def _archive_epoch(self) -> None:
+        if not self._epoch_messages:
+            return
+        # 没有执行过动作的页面（例如一闪而过的加载页）不进入长期历史；
+        # 它的截图和文字对后续决策没有可复用价值，归档只会增加缓存成本。
+        if not self._epoch_logs:
+            self._epoch_messages = []
+            self._epoch_key = None
+            return
+        # 历史页面只保留最近动作，避免长页面（例如反复确认兑换）把
+        # 归档摘要撑大；当前页面的完整日志仍在本页消息里。
+        recent_logs = self._epoch_logs[-6:]
+        logs = "\n".join(recent_logs)
+        summary = (
+            f"历史页面 {self._epoch_number} 摘要（截图已省略；"
+            "当前页面以最新观测为准）：\n"
+            f"页面阶段：{self._epoch_stage}\n"
+            f"Activity：{self._epoch_activity}\n"
+            f"最后编排状态：{self._epoch_context}\n"
+            f"动作记录：\n{logs}"
+        )[:MAX_HISTORY_SUMMARY_CHARS]
+        self.history.append({"role": "user", "content": summary})
+        self._epoch_messages = []
+        self._epoch_key = None
+        self._epoch_logs = []
+
     def next_tool(
         self,
         observation: Observation,
@@ -191,21 +330,30 @@ class VisionModel:
         forced_tool: str | None = None,
         allowed_tools: frozenset[str] | None = None,
     ) -> tuple[str, dict[str, Any], str]:
-        user_message = self._current_observation(observation, context)
+        image_key = hashlib.sha256(observation.image).hexdigest()
+        if self._epoch_key is None:
+            self._begin_epoch(observation, context, allowed_tools, image_key)
+        elif image_key != self._epoch_key:
+            # 页面变化时才归档旧页并追加新截图；同一页面期间沿用旧截图，
+            # 让上一轮完整请求（含截图）继续成为下一轮的缓存前缀。
+            self._archive_epoch()
+            self._begin_epoch(observation, context, allowed_tools, image_key)
+        else:
+            self._append_status(observation, context, allowed_tools)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self.system_prompt},
             *self.history,
-            user_message,
+            *self._epoch_messages,
         ]
         for repair_attempt in range(TOOL_ARGUMENT_REPAIR_ATTEMPTS + 1):
             response = self._with_retries(
                 lambda: self._request(
                     messages,
                     forced_tool=forced_tool,
-                    allowed_tools=allowed_tools,
                 ),
                 "视觉模型调用",
             )
+            self._log_usage(response)
             message = response.choices[0].message
             tool_calls = getattr(message, "tool_calls", None) or []
             if len(tool_calls) > 1:
@@ -309,25 +457,21 @@ class VisionModel:
         args: dict[str, Any],
         result: ToolResult,
     ) -> None:
+        del context, observation
         self._turn_number += 1
-        self.history.extend(
+        action = self._action_json(name, args)
+        result_json = self._result_json(result)
+        self._epoch_logs.append(
+            f"回合 {self._turn_number}：动作={action}；结果={result_json}"
+        )
+        # 当前页面截图已经在本页第一条消息里；这里只追加动作与结果，
+        # 不再为每一轮重复一段观测摘要。
+        self._epoch_messages.extend(
             [
+                {"role": "assistant", "content": action},
                 {
                     "role": "user",
-                    "content": self._history_summary(
-                        context, observation, self._turn_number
-                    ),
-                },
-                {
-                    "role": "assistant",
-                    "content": self._action_json(name, args),
-                },
-                {
-                    "role": "user",
-                    "content": (
-                        "编排器已执行上一动作，结果如下；下一步必须以最新屏幕观测为准：\n"
-                        + self._result_json(result)
-                    ),
+                    "content": "编排器已执行该动作；结果：" + result_json,
                 },
             ]
         )

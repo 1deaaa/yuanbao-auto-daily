@@ -25,7 +25,6 @@ from .constants import (
     DAILY_ABILITY_TOP_BUTTON_Y_RATIO,
     DAILY_ABILITY_VOICE_BUTTON_X_RATIO,
     DAILY_ABILITY_VOICE_BUTTON_Y_RATIO,
-    PACKAGE_NAME,
 )
 from .errors import (
     AgentError,
@@ -63,45 +62,6 @@ class ExecutorContentMixin:
             return observation
         self.device.input("keyevent", "KEYCODE_BACK")
         time.sleep(0.4)
-        return self.observe()
-
-    def _start_new_question_chat(self, observation: Observation) -> Observation:
-        """趣问每轮新建空白会话，避免沿用上一轮消息和附件面板。"""
-        variant = getattr(self, "prompt_variant", None)
-        if (
-            not variant
-            or not variant.startswith("question-")
-            or observation.stage not in {"chat", "app"}
-        ):
-            return observation
-        marker = find_node(observation.nodes, "新建对话", exact=True)
-        if marker is None:
-            activity = observation.activity.lower()
-            if PACKAGE_NAME not in activity and "home.v2." not in activity:
-                return observation
-            self._tap_point(self.width - 72, 105)
-            time.sleep(0.8)
-            print("趣问任务按新版聊天首页右上角入口新建空白对话")
-            return self.observe()
-        marker_bounds = marker.interaction_bounds
-        parents = [
-            node
-            for node in observation.nodes
-            if node.enabled
-            and node.clickable
-            and node.bounds.area >= marker_bounds.area
-            and node.bounds.left <= marker_bounds.center[0] <= node.bounds.right
-            and node.bounds.top <= marker_bounds.center[1] <= node.bounds.bottom
-        ]
-        target = min(parents, key=lambda node: node.bounds.area, default=None)
-        if target is None:
-            self._tap_point(self.width - 72, 105)
-            time.sleep(0.8)
-            print("趣问任务按新版聊天首页右上角入口新建空白对话")
-            return self.observe()
-        self._tap_node(target)
-        time.sleep(0.8)
-        print("趣问任务已新建空白对话，避免复用上一轮会话")
         return self.observe()
 
     def _input_fixed_prompt(self, observation: Observation) -> ToolResult:
@@ -384,7 +344,7 @@ class ExecutorContentMixin:
 
     def _current_test_image_path(self) -> Path:
         config = getattr(self, "config", None)
-        path = getattr(config, "test_image_path", Path("测试题目.png"))
+        path = getattr(config, "test_image_path", Path("assets/测试题目.png"))
         if getattr(self, "current_task_kind", None) != "image":
             return path
         count = int(getattr(self, "current_task_expected_count", 1) or 1)

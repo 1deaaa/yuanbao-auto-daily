@@ -3121,16 +3121,20 @@ class 元宝任务测试(unittest.TestCase):
         workflow = task.Workflow(self.配置(), 假执行器())
         workflow.phase = "report"
         workflow.daily_ability_done = True
-        result = workflow._parse_report(
-            {
-                "available_tasks": ["question", "writing", "image", "photo_question"],
-                "question": 4,
-                "writing": 3,
-                "image": 3,
-                "photo_question": 3,
-                "same_template": 0,
-            }
-        )
+        report = {
+            "available_tasks": ["question", "writing", "image", "photo_question"],
+            "question": 4,
+            "writing": 3,
+            "image": 3,
+            "photo_question": 3,
+            "same_template": 0,
+        }
+        # 纯视觉报告一次性把四项都报成达标时，编排层先要求再观测一次，
+        # 避免把看不到的任务行用目标值补成已完成（12-11 账号2 的做同款）。
+        first = workflow._parse_report(report)
+        self.assertFalse(first.ok)
+        self.assertEqual(workflow.phase, "report")
+        result = workflow._parse_report(report)
         self.assertTrue(result.ok)
         self.assertEqual(workflow.skipped_tasks, {"same_template"})
         self.assertEqual(workflow.phase, "open_exchange")

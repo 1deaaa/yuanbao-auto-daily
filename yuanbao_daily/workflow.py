@@ -87,6 +87,10 @@ class Workflow(
     # 视觉报告里连续“看不到做同款”的次数。做同款的任务行会随滚动进出视口，
     # 单次漏报不足以判定缺席；连续多次且每次都读到其它固定任务才算证据。
     same_template_absent_reports: int = 0
+    # 首次读到"全部任务达标"时置位，要求再观测一次才采信。
+    # 视觉模型在看不到某个任务行时会用目标值把它补成已完成（2026-12-11 账号2：
+    # 每日任务只有 4 行、没有做同款，仍报 same_template 1/1 并直接收尾）。
+    completion_recheck_pending: bool = False
     terminal_restore: bool = False
     recovering: bool = False
     recover_phase: str | None = None

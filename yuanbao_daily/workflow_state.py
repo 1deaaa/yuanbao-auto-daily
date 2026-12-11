@@ -52,6 +52,7 @@ class WorkflowStateMixin:
         self.progress = {key: None for key in TASK_ORDER}
         # 视觉报告把已完成的计数读回 0 时，先累计可疑次数；连续多次才接受回退。
         self.progress_regressions: dict[str, int] = {}
+        self.completion_recheck_pending = False
         self.task_targets = {}
         self.skipped_tasks.clear()
         self.confirmed_unavailable_tasks.clear()
@@ -323,6 +324,15 @@ class WorkflowStateMixin:
     def _task_target(self, key: str) -> int:
         """返回任务的目标次数；页面给出的口径优先于默认常量。"""
         return self.task_targets.get(key) or TASK_TARGET_COUNTS.get(key, 3)
+
+
+    def _all_tasks_at_target(self, values: dict[str, int]) -> bool:
+        """所有未被跳过/判定缺席的任务是否都达到页面口径的目标次数。"""
+        return all(
+            values.get(key, 0) >= self._task_target(key)
+            for key in TASK_ORDER
+            if key not in self.skipped_tasks
+        )
 
     def _task_kind(self) -> str:
         return self.target or ""

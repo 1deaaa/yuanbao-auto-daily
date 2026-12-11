@@ -10,6 +10,7 @@ from .constants import (
     DEFAULT_CARD_NAME,
     EXCHANGE_FOREIGN_PRODUCT_MARKERS,
     EXCHANGE_TARGET_MARKERS,
+    MIN_CREDIBLE_POINTS,
     WELFARE_ACTIVITY_MARKERS,
     WELFARE_REWARD_BUTTON_Y_RATIO,
 )
@@ -179,6 +180,14 @@ class ExecutorExchangeMixin:
         依然可读。读不到任一值时返回 None，调用方继续走正常兑换流程。
         """
         points: int | None = None
+        # 福利页顶部除了积分余额，还有任务计数、角标、活动编号等小整数。
+        # 旧实现把 y<160 内所有纯数字取 min 当余额：一个"3"就能让程序判定
+        # "3 < 30000 积分不足"，并把 unavailable 固化进当天状态。这里要求
+        # 要么文本自带"积分"字样，要么页面存在"积分"语境，要么数值达到
+        # 真实余额量级；三者都不满足的纯数字一律不作数。
+        has_points_label = any(
+            "积分" in f"{node.text}{node.content_desc}" for node in observation.nodes
+        )
         for node in observation.nodes:
             if node.bounds.area <= 0 or node.bounds.top > 160:
                 continue
@@ -186,7 +195,16 @@ class ExecutorExchangeMixin:
             match = re.fullmatch(r"(\d+)(?:\s*积分)?", value)
             if match is None:
                 continue
-            points = min(points, int(match.group(1))) if points is not None else int(match.group(1))
+            number = int(match.group(1))
+            if (
+                "积分" not in value
+                and not has_points_label
+                and number < MIN_CREDIBLE_POINTS
+            ):
+                continue
+            # 取最大而不是最小：福利页顶部同时有余额和"每日问元宝得积分"的
+            # 5000/6000/8000/10000 奖励档位，取最小会把档位当余额。
+            points = max(points, number) if points is not None else number
         if points is None:
             return None, None
         cost: int | None = None
@@ -482,7 +500,15 @@ class ExecutorExchangeMixin:
         candidates = labelled or plain
         if not candidates:
             return None
-        # 积分数字紧邻“我的积分：”，通常是顶部最靠左的纯数字节点。
+        # 顶部最大的可信数字才是余额：兑换页顶部同时有商品价格、限时倒计时、
+        # 以及"每日问元宝得积分"的 5000/6000/8000/10000 奖励档位。旧实现取
+        # "最靠左"的数字，2026-12-11 账号1 实际余额 44200 被读成 12000，
+        # 于是整天判定"积分不足"、一次都没去兑换。
+        credible = [
+            value for _, value in candidates if value >= MIN_CREDIBLE_POINTS
+        ]
+        if credible:
+            return max(credible)
         return min(candidates, key=lambda item: item[0])[1]
 
 
@@ -557,12 +583,27 @@ class ExecutorExchangeMixin:
                 prize_records_opened=False,
             )
         if recovered == "unavailable":
-            return self._result(
-                True,
-                "已从同日状态恢复：QQ超级会员3天卡积分不足，已安全跳过兑换",
-                stage=observation.stage,
-                reward_unavailable=True,
+            # 同日状态记着"积分不足"不代表现在依然不足：做任务会持续加分。
+            # 2026-12-11 账号1 早上判不足、下午积分已 4 万多，却因为这条记录
+            # 整天不再核对、也没去兑换。这里复核当前读数，只有仍然明确不足
+            # 才继续跳过；读不到或已经够，就撤销标记走正常兑换。
+            points, cost = self._read_points_and_cost(observation)
+            if points is not None and cost is not None and points < cost:
+                return self._result(
+                    True,
+                    "已从同日状态恢复：QQ超级会员3天卡积分不足，已安全跳过兑换",
+                    stage=observation.stage,
+                    reward_unavailable=True,
+                )
+            self.reward_unavailable = False
+            self.exchange_confirmed = False
+            self._clear_exchange_state()
+            print(
+                "同日状态曾判定积分不足，但当前读数 "
+                f"{points if points is not None else '未知'}/"
+                f"{cost if cost is not None else '未知'} 不再成立，撤销跳过标记继续兑换"
             )
+            recovered = None
         if self._has_exchange_success(observation):
             self.exchange_confirmed = True
             self._write_state("pending")
@@ -745,6 +786,22 @@ class ExecutorExchangeMixin:
                 "exchange_status": exchange_status,
             }
         )
+        write_daily_state(path, state)
+
+
+    def _clear_exchange_state(self) -> None:
+        """撤销当日的"积分不足"结论，让本轮重新核对兑换资格。
+
+        只在确认旧结论已不成立时调用；"已兑换"（used/pending）不在此列，
+        重复兑换会真的扣积分。
+        """
+        path = self.config.state_path
+        state = self._read_state()
+        if state.get("date") != self.today:
+            return
+        if state.get("exchange_status") != "unavailable":
+            return
+        state.pop("exchange_status", None)
         write_daily_state(path, state)
 
 

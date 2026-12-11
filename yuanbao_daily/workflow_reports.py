@@ -386,6 +386,45 @@ class WorkflowReportsMixin:
         self.zero_growth_escalations = 0
         if getattr(self, "escalation_kind", "") == "zero_growth":
             self.exit_takeover("计数已推进，模型找到的路径可以落账")
+        # 首次从"未达标"跳到"达标"且报告里明确声称看到了该任务行时，先不写进度，
+        # 要求再观测一次：视觉模型看不到某个任务行时会用目标值把它补成已完成，
+        # 一次采信就会让整项任务当天一次都不跑（2026-12-11 账号2 的做同款）。
+        # 未声明 available_tasks 的报告不做复核：那种情况下的"达标"可能只是
+        # 页面目录残缺、其余任务被当成跳过，复核没有意义。
+        reported_available = args.get("available_tasks")
+        declared = reported_available if isinstance(reported_available, list) else []
+        jumped_to_target = any(
+            merged_values.get(key, 0) >= self._task_target(key)
+            and (self.progress.get(key) or 0) < self._task_target(key)
+            # 本地树能读到该任务时读数是权威的，不需要二次确认；
+            # 只有纯视觉读数（树不可用）才需要。
+            and not (
+                local_report is not None
+                and isinstance(local_report.get(key), int)
+            )
+            for key in TASK_ORDER
+            if key in declared
+        )
+        was_all_done = self._all_tasks_at_target(
+            {key: self.progress.get(key) or 0 for key in TASK_ORDER}
+        )
+        if (
+            jumped_to_target
+            and self._all_tasks_at_target(merged_values)
+            and not was_all_done
+            and not self.completion_recheck_pending
+        ):
+            self.completion_recheck_pending = True
+            self.phase = "report"
+            self.substate = {}
+            self.progress_refresh_pending = True
+            print("首次读到全部任务达标，再观测一次以排除漏看任务行")
+            return ToolResult(
+                False,
+                "首次读到全部任务达标；请再按当前截图报告一次实际计数，不要沿用上一次的数字",
+                {"stage": "welfare", "visual_replan": True},
+            )
+        self.completion_recheck_pending = False
         self._merge_progress(merged_values, authoritative_keys)
         if self.terminal_restore:
             # 收尾快路径只能由福利页的任务计数确认：本地状态可能把实际没做的
@@ -409,8 +448,21 @@ class WorkflowReportsMixin:
                     + "；继续执行每日任务"
                 )
             else:
-                self.phase = "return_home"
-                return ToolResult(True, "福利页已确认全部任务完成，直接收尾")
+                if self.executor.reward_use_confirmed:
+                    self.phase = "return_home"
+                    return ToolResult(True, "福利页已确认全部任务完成，直接收尾")
+                # 任务做完了，但"当天早些时候积分不足"不能成为整天不再核对的理由：
+                # 做任务会持续加分。2026-12-11 账号1 早上判跳过、下午积分已 4 万多，
+                # 却因为这条记录直接收尾，一次都没去福利中心兑换。
+                # 这里仍然走一次兑换核对；真的不足时执行层会重新判定并安全跳过。
+                self.terminal_restore = False
+                self.executor.reward_unavailable = False
+                self.phase = "open_exchange"
+                self.substate = {}
+                return ToolResult(
+                    True,
+                    "福利页已确认全部任务完成；先核对兑换资格再收尾",
+                )
         self._select_next()
         return ToolResult(True, "已更新福利中心任务进度")
 

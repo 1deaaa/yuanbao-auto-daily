@@ -181,6 +181,17 @@ main() {
     if [ "$code1" -eq 0 ] && [ "$code2" -eq 0 ]; then
         exit 0
     fi
+    # 不可逆失败（需人工 75 / 重试耗尽 76 / 中止 130）按 76 退出：
+    # service 的 RestartPreventExitStatus 会跳过重启，避免把同一轮失败重跑一遍。
+    local code
+    for code in "$code1" "$code2"; do
+        case "$code" in
+            75 | 76 | 130)
+                log "存在不可逆失败（$code），按 76 退出，交给人工处理"
+                exit 76
+                ;;
+        esac
+    done
     exit 1
 }
 

@@ -90,9 +90,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "只有在编排器已滚动到每日任务区域后，才能按当前截图报告进度。"
                 "每项任务的目标次数均以页面实际分母为准：例如某项写着 (0/1) 或 (1/1) 时，"
                 "需将分母 1 填入对应 *_target 字段（如 question_target、writing_target、image_target、"
-                "photo_question_target、same_template_target）；若“趣问元宝得积分”旁直接显示“已领取”"
-                "（无 x/N），则填入 question=1、question_target=1；若“做同款”写着“已完成”（无 x/3），"
-                "则填入 same_template=1、same_template_target=1。"
+                "photo_question_target、same_template_target）；若每日任务区里的“趣问元宝得积分”"
+                "旁直接显示“已领取”（无 x/N），则填入 question=1、question_target=1；"
+                "若每日任务区里的“做同款”行写着“已完成”（无 x/3），则填入 same_template=1、"
+                "same_template_target=1。"
+                "注意：页面顶部推荐模板区的“做同款”按钮是模板入口，不是每日任务行，"
+                "不能据此填 same_template；某项在每日任务区里没有对应的行时，"
+                "就不要写该字段、也不要写进 available_tasks，绝不能用目标值把它补成已完成。"
             ),
             "parameters": {
                 "type": "object",
@@ -348,6 +352,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "description": (
                 "当最新截图明确已经显示兑换商城时，报告当前可见积分、QQ超级会员3天卡价格和目标商品是否在当前视口。"
                 "无障碍层级为空时也以截图为准；不要猜测数字，未进入商城或看不到目标卡时不要调用。"
+                "points 只填页面顶部横条里紧挨“奖品记录 / 兑换商城”按钮、带星形图标的那个积分余额大数字"
+                "（五位数，例如 44200）；页面中部的 5000/6000/8000/10000 是“每日问元宝得积分”的"
+                "奖励档位，不是余额，绝不能相加或拿来当 points。"
             ),
             "parameters": {
                 "type": "object",

@@ -153,6 +153,14 @@ class DailyAgent:
                 text = str(item.get("text", "")).strip()
                 if not text:
                     return ToolResult(False, f"第 {idx} 步 type_text 内容为空"), markers
+                if not any(32 < ord(ch) < 127 for ch in text):
+                    return (
+                        ToolResult(
+                            False,
+                            "type_text 仅支持英文/数字；发送测试文本请直接改用 op='type_short_prompt'",
+                        ),
+                        markers,
+                    )
                 self.device.clear_and_type(text)
                 executed_notes.append(f"type_text(len={len(text)})")
                 time.sleep(0.3)
@@ -163,19 +171,27 @@ class DailyAgent:
             waited = self.device.wait_settled(timeout=self.config.generation_wait_timeout)
             executed_notes.append(f"settled({waited:.1f}s)")
         else:
-            time.sleep(0.6)
+            # 留足 1.0s 让侧边抽屉/弹窗/路由动画完全展开，避免半动画截屏导致重复点击
+            time.sleep(1.0)
 
-        # 包名围栏硬校验：误跳外部 App（微信/QQ/浏览器/应用商店等）立即拉回元宝
+        # 包名围栏硬校验：误跳外部 App（微信/QQ/浏览器/应用商店等）或误退桌面立即拉回元宝
         pkg, _ = self.device.foreground_info()
         if not is_package_allowed(pkg):
-            self.device.press_back()
-            time.sleep(0.5)
+            is_launcher = "launcher" in pkg.lower()
+            if not is_launcher:
+                self.device.press_back()
+                time.sleep(0.5)
             self.device.launch_app(TARGET_PACKAGE)
-            time.sleep(1.0)
+            time.sleep(1.5)
+            hint = (
+                f"误触系统返回手势退回桌面（{pkg}），已重新拉回元宝；禁止从屏幕左边缘右滑，打开菜单请直接点击左上角图标"
+                if is_launcher
+                else f"包名围栏拦截：操作跳出到了外部应用 {pkg}，已强制拉回元宝；禁止再点该外部入口"
+            )
             return (
                 ToolResult(
                     False,
-                    f"包名围栏拦截：操作跳出到了外部应用 {pkg}，已强制拉回元宝；禁止再点该外部入口",
+                    hint,
                     {"blocked_external_package": pkg},
                 ),
                 markers,

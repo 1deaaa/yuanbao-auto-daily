@@ -1,0 +1,168 @@
+"""端到端主循环测试：正常闭环、兑换误点拦截恢复、包名围栏拉回与退出码 75。"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import tempfile
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from auto_yuanbao.agent import DailyAgent
+from auto_yuanbao.config import EXIT_MANUAL_ACTION, EXIT_OK, PROJECT_ROOT, TARGET_PACKAGE, Config
+from auto_yuanbao.models import ScreenFrame, ToolResult, UsageRecord, UsageSummary
+
+
+def _jpeg_bytes(color: tuple[int, int, int]) -> bytes:
+    img = Image.new("RGB", (648, 960), color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=75)
+    return buf.getvalue()
+
+
+class _FakeDevice:
+    def __init__(self, packages: list[str] | None = None):
+        self.calls: list[tuple] = []
+        self._frame_idx = 0
+        self._packages = list(packages or [])
+
+    def launch_app(self, package: str = TARGET_PACKAGE) -> None:
+        self.calls.append(("launch_app", package))
+
+    def capture_frame(self) -> ScreenFrame:
+        self._frame_idx += 1
+        raw = _jpeg_bytes((self._frame_idx * 30 % 255, 60, 120))
+        return ScreenFrame(
+            jpeg_bytes=raw,
+            image_width=648,
+            image_height=960,
+            device_width=1080,
+            device_height=1600,
+            image_sha256=hashlib.sha256(raw).hexdigest(),
+            foreground_package=TARGET_PACKAGE,
+            foreground_activity=".Main",
+            captured_at=float(self._frame_idx),
+        )
+
+    def tap(self, x: int, y: int) -> None:
+        self.calls.append(("tap", x, y))
+
+    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 400) -> None:
+        self.calls.append(("swipe", x1, y1, x2, y2, duration_ms))
+
+    def long_press(self, x: int, y: int, duration_ms: int = 2000) -> None:
+        self.calls.append(("long_press", x, y, duration_ms))
+
+    def press_back(self) -> None:
+        self.calls.append(("back",))
+
+    def clear_and_type(self, text: str) -> None:
+        self.calls.append(("type", text))
+
+    def wait_settled(self, timeout: float = 20.0) -> float:
+        self.calls.append(("wait_settled", timeout))
+        return 1.2
+
+    def foreground_info(self) -> tuple[str, str]:
+        if self._packages:
+            return self._packages.pop(0), ".Act"
+        return TARGET_PACKAGE, ".Main"
+
+    def push_test_image(self, path: Path) -> str:
+        self.calls.append(("push_image", str(path)))
+        return "/sdcard/Pictures/auto_yuanbao_test.png"
+
+
+class _FakeVlm:
+    def __init__(self, script: list[tuple[str, dict]]):
+        self.script = list(script)
+        self.results: list[ToolResult] = []
+        self.usage_summary = UsageSummary()
+        self._n = 0
+
+    def decide_next(self, frame: ScreenFrame, status_text: str):
+        self._n += 1
+        name, args = self.script.pop(0)
+        usage = UsageRecord(prompt_tokens=2000, cached_tokens=1500, completion_tokens=100)
+        self.usage_summary.add(usage)
+        return name, args, f"c{self._n}", usage
+
+    def record_tool_result(self, call_id: str, result: ToolResult) -> None:
+        self.results.append(result)
+
+
+class TestAgentFlow(unittest.TestCase):
+    def _config(self, tmp: str) -> Config:
+        return Config(
+            model_id="test",
+            base_url="http://localhost/v1",
+            api_key="k",
+            prompt_path=PROJECT_ROOT / "prompts" / "system.md",
+            state_dir=Path(tmp) / "state",
+            report_dir=Path(tmp) / "reports",
+        )
+
+    def test_full_flow_with_external_fence_and_foreign_redeem_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            # 第 1 次动作跳到微信被包名围栏拉回，后续正常
+            dev = _FakeDevice(packages=["com.tencent.mm", TARGET_PACKAGE])
+            vlm = _FakeVlm(
+                [
+                    ("act", {"steps": [{"op": "tap", "x": 100, "y": 200}]}),
+                    (
+                        "act",
+                        {
+                            "steps": [
+                                {"op": "tap", "x": 300, "y": 800},
+                                {"op": "type_short_prompt"},
+                                {"op": "tap", "x": 600, "y": 800},
+                            ],
+                            "wait_settled": True,
+                        },
+                    ),
+                    ("mark_phase", {"next_phase": "exchange", "summary": "全部任务已完成"}),
+                    # 先故意尝试误兑绿钻，必须被拦截
+                    (
+                        "confirm_redeem",
+                        {
+                            "product_name": "QQ音乐绿钻3天卡",
+                            "points": 35000,
+                            "cost": 20000,
+                            "x": 320,
+                            "y": 700,
+                        },
+                    ),
+                    ("skip_redeem", {"reason": "目标卡积分不足", "points": 12000, "cost": 30000}),
+                    ("finish", {"summary": "今日任务完成，积分不足已安全跳过兑换"}),
+                ]
+            )
+            agent = DailyAgent(cfg, dev, vlm)
+            outcome = agent.run()
+
+            self.assertEqual(outcome.exit_code, EXIT_OK)
+            self.assertEqual(outcome.status, "SUCCESS")
+            self.assertIsNotNone(outcome.report_path)
+            self.assertTrue(outcome.report_path.is_file())
+            # 确认第 1 次外跳微信被拒绝且拉回
+            self.assertFalse(vlm.results[0].ok)
+            self.assertIn("包名围栏", vlm.results[0].message)
+            # 确认绿钻兑换被安全拦截
+            self.assertFalse(vlm.results[3].ok)
+            self.assertIn("安全拦截", vlm.results[3].message)
+
+    def test_need_human_exits_75(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            dev = _FakeDevice()
+            vlm = _FakeVlm([("need_human", {"reason": "需要短信验证码登录"})])
+            agent = DailyAgent(cfg, dev, vlm)
+            outcome = agent.run()
+            self.assertEqual(outcome.exit_code, EXIT_MANUAL_ACTION)
+            self.assertEqual(outcome.status, "MANUAL_REQUIRED")
+
+
+if __name__ == "__main__":
+    unittest.main()

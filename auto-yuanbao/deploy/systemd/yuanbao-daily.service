@@ -1,0 +1,20 @@
+[Unit]
+Description=腾讯元宝每日任务（auto-yuanbao 纯视觉串行 KVM 双实例）
+After=network-online.target graphical-session.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/aidea/Desktop/auto-daily/auto-yuanbao
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/aidea/Desktop/auto-daily/auto-yuanbao/scripts/run_serial.sh
+TimeoutStartSec=infinity
+KillMode=control-group
+RestartPreventExitStatus=75 76
+# 宿主机级安全上限：单实例客户机默认 3072MB / 3 核，给 QEMU+KVM 留足余量防误杀同时避免失控
+MemoryHigh=5G
+MemoryMax=6G
+CPUQuota=400%
+
+[Install]
+WantedBy=default.target

@@ -113,7 +113,11 @@ class ExecutorContentMixin:
                 # Compose 写作页偶尔没有可访问输入节点，点击主题区域可唤起输入框。
                 self._tap_point(self.width // 2, min(self.height - 100, 755))
             elif observation.stage in {"chat", "app", "unknown"}:
-                self._tap_point(self.width // 2, self.height - 100)
+                switch_kb = find_node(observation.nodes, "切换键盘", clickable_only=False)
+                if switch_kb is not None and switch_kb.bounds.area > 0:
+                    self._tap_node(switch_kb)
+                else:
+                    self._tap_point(self.width // 2, self.height - 100)
             time.sleep(0.8)
             observation = self.observe()
         if input_node is None:
@@ -124,6 +128,8 @@ class ExecutorContentMixin:
             return self._result(False, "固定测试文本含中文，当前设备未配置可靠中文输入；请在 TEST_PROMPT 中使用英文")
         escaped = encode_adb_input_text(value)
         # 写作/聊天页面会复用草稿框；每轮必须替换旧内容，不能将任务标记追加到上一轮。
+        toggle_ime_next = False
+        ime_toggled = False
         for attempt in range(3):
             if attempt:
                 refreshed = self.observe()
@@ -146,15 +152,35 @@ class ExecutorContentMixin:
                     return self._result(False, "旧输入内容未能清空，已中止本轮以避免拼接发送")
                 observation = cleared
                 input_node = cleared_input
+            if toggle_ime_next and not ime_toggled:
+                # 若上一轮输入的英文被拼音/全角输入法改写，用 Shift+Space 切回英文键盘再输。
+                self.device.input("keycombination", "59", "62")
+                ime_toggled = True
+                toggle_ime_next = False
+                time.sleep(0.3)
             self.device.input("text", escaped)
             check_deadline = time.monotonic() + 2.5
+            last_observed_text = ""
             while time.monotonic() < check_deadline:
                 after = self.observe()
                 after_input = self._find_input(after)
-                if after_input is not None and after_input.text.strip() == value:
-                    return self._result(True, "已在当前输入框中准确填入固定测试文本", stage=after.stage)
+                if after_input is not None:
+                    last_observed_text = after_input.text.strip()
+                    if last_observed_text == value:
+                        return self._result(True, "已在当前输入框中准确填入固定测试文本", stage=after.stage)
                 time.sleep(0.4)
+            if self._looks_like_ime_interference(value, last_observed_text):
+                toggle_ime_next = True
         return self._result(False, "固定测试文本没有出现在输入框")
+
+    @staticmethod
+    def _looks_like_ime_interference(expected: str, actual: str) -> bool:
+        """判断实际输入结果是否遭到中文输入法组词/全角标点拦截。"""
+        if not actual or actual == expected or expected.endswith(actual):
+            return False
+        if any(ord(char) > 127 for char in actual):
+            return True
+        return " " in expected and actual.count(" ") < expected.count(" ")
 
 
     def _find_input(self, observation: Observation) -> Node | None:
@@ -267,20 +293,44 @@ class ExecutorContentMixin:
             # 不发送给元宝，避免额外后缀影响任务识别。
             value = value.rstrip()
             if re.match(r"What is \d+\s*(?:\+|plus)\s*\d+\?", value):
-                seed = int(hashlib.sha256(variant.encode("utf-8")).hexdigest()[:8], 16)
-                # 趣问需要不同题目避免被元宝去重；每题都要求最短回答，
-                # 减少等待生成的时间。
-                natural_questions = (
-                    "Answer with one number: what is 3+5?",
-                    "Answer with one word: name a primary color?",
-                    "Answer with one number: what is 9-4?",
-                    "Answer in one short sentence: give one tip to save water?",
-                    "Answer with one number: what is 6+7?",
-                    "Answer with one word: name a healthy fruit?",
-                )
-                return natural_questions[seed % len(natural_questions)]
+                return self._unique_question(variant)
             return value
         return f"{value} {variant}"
+
+
+    def _unique_question(self, variant: str) -> str:
+        """按轮次标记派生互不重复的自然问句。
+
+        元宝会忽略与历史完全相同的问题，重复提问不会推动福利计数。原先从
+        6 道固定题里取模，重试超过 6 轮必然复现同一题；这里改为按标记派生
+        算术题，并保证不同标记得到不同题目。
+
+        同一标记必须稳定返回同一题：`send_message` 会多次读取本方法校验
+        输入框内容，若同一轮内题目漂移会被判成“不是固定测试文本”。
+        """
+        cache = getattr(self, "_question_prompt_cache", None)
+        if cache is None:
+            cache = {}
+            self._question_prompt_cache = cache
+        cached = cache.get(variant)
+        if cached is not None:
+            return cached
+        seed = int(hashlib.sha256(variant.encode("utf-8")).hexdigest()[:8], 16)
+        # 题库按标记派生，数字放在句中、结尾保持自然单词，避免元宝把带
+        # 内部标记的文本当成异常输入；要求最短回答以缩短生成等待。
+        templates = (
+            "Answer with one number: what is {left} plus {right} in digits?",
+            "Answer with one number: what is {left} minus {right} in digits?",
+            "Answer with one number: what is the sum of {left} and {right}?",
+            "Answer with one number: what is {left} times {right} in digits?",
+        )
+        left = 12 + seed % 87
+        right = 11 + (seed // 87) % 86
+        question = templates[(seed // (87 * 86)) % len(templates)].format(
+            left=left, right=right
+        )
+        cache[variant] = question
+        return question
 
 
     def _wait_generation(self) -> ToolResult:

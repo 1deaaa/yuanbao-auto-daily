@@ -92,13 +92,11 @@ class ExecutorActionsMixin:
             after_tap = self._observe_after_daily_ability_action(
                 before_tap, navigation_expected=True
             )
+        elif was_welfare_context:
+            after_tap = self._observe_after_entry_tap()
         else:
             time.sleep(0.8)
             after_tap = self.observe()
-        # 福利页任务行动按钮是 WebView 的异步路由入口。短暂仍显示福利页
-        # 不代表点击失败，必须给路由和新 Activity 一个有界加载窗口。
-        if was_welfare_context:
-            after_tap = self._observe_after_entry_tap()
         stage = after_tap.stage
         if stage == "welfare" and was_welfare_context:
             # 福利 WebView 的旧层级可能在第一次点击后继续返回，导致入口循环。
@@ -117,8 +115,12 @@ class ExecutorActionsMixin:
         if stage == "welfare" and was_welfare_context:
             return self._result(
                 False,
-                "任务入口点击后仍停留在福利中心，已等待异步导航仍未切换页面",
+                f"任务入口点击后仍停留在福利中心，已等待异步导航仍未切换页面；上次点击 ({x}, {y})"
+                f"（屏幕像素 {self.width}x{self.height}）未命中可跳转按钮。"
+                "请对照最新截图重新定位目标按钮中心，大幅调整坐标后重试",
                 stage=stage,
+                activity=after_tap.activity,
+                failed_tap=(x, y),
                 visual_replan=True,
             )
         return self._result(

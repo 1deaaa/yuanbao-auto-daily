@@ -101,6 +101,7 @@ from .welfare import (
     is_new_welfare_webview,
     merge_supplemental_task_progress,
     parse_local_welfare_progress,
+    parse_local_welfare_targets,
     parse_question_card_progress,
     parse_question_card_target,
 )
@@ -186,6 +187,7 @@ __all__ = [
     "normalize_tool_arguments",
     "parse_bounds",
     "parse_local_welfare_progress",
+    "parse_local_welfare_targets",
     "parse_question_card_progress",
     "parse_question_card_target",
     "parse_nodes",

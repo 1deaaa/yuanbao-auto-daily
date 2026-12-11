@@ -9,6 +9,8 @@ from .constants import (
     EXTRA_TASK_REPORT_LIMIT,
     FORCED_DAILY_TASKS,
     NEW_WELFARE_DAILY_TASKS,
+    PROGRESS_REGRESSION_CONFIRMATIONS,
+    SAME_TEMPLATE_ABSENT_CONFIRMATIONS,
     TASK_LABELS,
     TASK_ORDER,
     TASK_TARGET_COUNTS,
@@ -24,6 +26,7 @@ from .welfare import (
     is_new_welfare_page,
     merge_supplemental_task_progress,
     parse_local_welfare_progress,
+    parse_local_welfare_targets,
 )
 
 
@@ -174,21 +177,33 @@ class WorkflowReportsMixin:
                 not isinstance(value, str) or value not in TASK_ORDER for value in available
             ):
                 return ToolResult(False, "available_tasks 必须是任务目录中的字符串数组")
-        if observation is not None and self.phase == "report":
-            # 趣问元宝的目标次数写在卡片进度里（(0/3) 或 (0/4)），每天可能变化，
-            # 以页面为准，不能写死。
-            reported_question_target = args.get("question_target")
-            if isinstance(reported_question_target, int) and 1 <= reported_question_target <= TASK_TARGET_COUNTS["question"]:
-                self.task_targets["question"] = reported_question_target
+        if observation is not None and self.phase in {"report", "open_target"}:
+            # 各项任务的目标次数均可能随账号或日期变化（如 (0/1) 或 (0/4)），以页面口径为准。
+            local_targets = (
+                parse_local_welfare_targets(observation)
+                if observation.stage == "welfare"
+                else {}
+            )
             question_target = parse_question_card_target(observation)
-            if question_target is not None and "question_target" not in args:
-                self.task_targets["question"] = question_target
+            if question_target is not None:
+                local_targets.setdefault("question", question_target)
+            for key in TASK_ORDER:
+                target_field = f"{key}_target"
+                reported_target = args.get(target_field)
+                if (
+                    isinstance(reported_target, int)
+                    and 1 <= reported_target <= TASK_TARGET_COUNTS.get(key, 3)
+                ):
+                    self.task_targets[key] = reported_target
+                elif key in local_targets and target_field not in args:
+                    self.task_targets[key] = local_targets[key]
         if self.config.force_all_daily_tasks:
             # 视觉报告仍用于读取当前可见进度；任务目录只决定入口可见性，不能
             # 在强制模式下将趣问元宝或做同款写入 skipped_tasks。
             available = list(FORCED_DAILY_TASKS)
             self.skipped_tasks.clear()
         authoritative_keys: set[str] = set()
+        local_report: dict[str, Any] | None = None
         if observation is not None and self.phase == "report" and observation.stage == "welfare":
             local_report = merge_supplemental_task_progress(
                 observation, parse_local_welfare_progress(observation)
@@ -243,21 +258,31 @@ class WorkflowReportsMixin:
                     isinstance(visual_available, list)
                     and set(NEW_WELFARE_DAILY_TASKS).issubset(visual_available)
                     and "question" in visual_available
-                    and "same_template" not in visual_available
                 ):
-                    # 视觉模型已报告完整的四项固定任务目录，且明确没有做同款；
-                    # 这是当前页面的缺席证据，不需要继续盲目滚动。
-                    self.confirmed_unavailable_tasks.add("same_template")
-                if complete_catalog and local_report is not None:
-                    available_local = local_report.get("available_tasks", [])
-                    if (
-                        isinstance(available_local, list)
-                        and "same_template" not in available_local
-                        and not isinstance(local_report.get("same_template"), int)
-                    ):
-                        self.confirmed_unavailable_tasks.add("same_template")
-                    else:
+                    # 做同款的缺席判定不能来自“单次没列出来”：任务行随滚动进出
+                    # 视口，一次漏报就写死当日缺席，实测导致整项 3 次任务一次都没跑。
+                    # 但反过来也有真缺席的情况（2026-12-06 页面只有写作/拍题/P图
+                    # 三行）：因此改为“连续多次读到其它固定任务、且始终没读到做同款”
+                    # 才算证据，一次正确报告就立即撤销并清零。
+                    if "same_template" in visual_available:
                         self.confirmed_unavailable_tasks.discard("same_template")
+                        self.skipped_tasks.discard("same_template")
+                        self.same_template_absent_reports = 0
+                    else:
+                        self.same_template_absent_reports += 1
+                        if (
+                            self.same_template_absent_reports
+                            >= SAME_TEMPLATE_ABSENT_CONFIRMATIONS
+                        ):
+                            self.confirmed_unavailable_tasks.add("same_template")
+                if complete_catalog and local_report is not None:
+                    # 完整目录只能用来“撤销”缺席标记，不能用来“建立”它：做同款
+                    # 只有在进度文案解析成功时才会进目录，进度读不出来时目录同样
+                    # 缺这一项，与“页面确实没有”无法区分。缺席必须由
+                    # skip_unavailable_target 依据任务行标记和整页文案确认。
+                    if isinstance(local_report.get("same_template"), int):
+                        self.confirmed_unavailable_tasks.discard("same_template")
+                        self.skipped_tasks.discard("same_template")
             elif complete_catalog and local_report is not None:
                 authoritative_keys.update(
                     key for key in TASK_ORDER
@@ -275,19 +300,63 @@ class WorkflowReportsMixin:
             self.skipped_tasks.clear()
             if "same_template" in self.confirmed_unavailable_tasks:
                 self.skipped_tasks.add("same_template")
+        visual_available = (
+            args.get("available_tasks")
+            if isinstance(args.get("available_tasks"), list)
+            else None
+        )
         merged_values = {}
         for key, value in values.items():
+            previous = self.progress.get(key) or 0
+            if key in self.skipped_tasks:
+                merged_values[key] = previous
+                continue
             if key in authoritative_keys:
+                # 本地解析值来自无障碍树，是权威读数（包括合法的 0/3），直接采信。
+                locally_read = (
+                    local_report is not None
+                    and isinstance(local_report.get(key), int)
+                )
+                if (
+                    not locally_read
+                    and visual_available is not None
+                    and key not in visual_available
+                ):
+                    # 纯视觉报告未把该任务列入当前可见目录（如顶部“做同款”已滑出
+                    # 视口），不能把未观测任务的默认 0 当作计数回退而重做或丢进度。
+                    merged_values[key] = max(value, previous)
+                    continue
+                # 纯视觉报告（树不可用、靠截图读）允许继续读小值，但不能一次
+                # 把"已完成"打回"未完成"：漏看一个已完成任务行就会报 0，
+                # 直接采信会让整项已完成任务重做（12-06 22:35 现场）。
+                target_count = (
+                    self.task_targets.get(key)
+                    or TASK_TARGET_COUNTS.get(key, 3)
+                )
+                regression_from_done = (
+                    previous >= target_count
+                    and isinstance(value, int)
+                    and value < target_count
+                )
+                if not locally_read and regression_from_done:
+                    streak = self.progress_regressions.get(key, 0) + 1
+                    self.progress_regressions[key] = streak
+                    if streak < PROGRESS_REGRESSION_CONFIRMATIONS:
+                        merged_values[key] = previous
+                        continue
+                self.progress_regressions[key] = 0
                 merged_values[key] = value
-            elif key in self.skipped_tasks:
-                merged_values[key] = self.progress[key] or 0
             else:
-                merged_values[key] = max(value, self.progress[key] or 0)
+                self.progress_regressions[key] = 0
+                merged_values[key] = max(value, previous)
         if self.target and self.expected_count is not None and self.target in TASK_LABELS:
             if self.target in self.skipped_tasks:
+                # 先取标签：_select_next() 会把 self.target 置空（没有待办时），
+                # 之后再取 TASK_LABELS[self.target] 会抛 KeyError。
+                skipped_label = TASK_LABELS[self.target]
                 self._merge_progress(merged_values, authoritative_keys)
                 self._select_next()
-                return ToolResult(True, f"当前页面未提供任务 {TASK_LABELS[self.target]}，已跳过旧入口")
+                return ToolResult(True, f"当前页面未提供任务 {skipped_label}，已跳过旧入口")
             current = merged_values[self.target]
             if current < self.expected_count:
                 self._merge_progress(merged_values, authoritative_keys)
@@ -295,6 +364,11 @@ class WorkflowReportsMixin:
                 # 元宝会忽略完全相同的问题，重复原短语不会推动福利计数。
                 if self.target in {"question", "writing"}:
                     self.prompt_retry_serial += 1
+                # 同一任务连续多轮“动作成功但计数零增长”说明当前路径无法落账
+                # （例如入口点到了不记账的普通聊天）。继续重试只会耗尽步数并
+                # 掩盖真实原因，这里累计轮次并交给主循环在达到阈值时中止。
+                self.zero_growth_rounds += 1
+                self.zero_growth_target = self.target
                 # 入口可能经过活动页或视觉重规划后才重新定位；清空本轮
                 # 的聊天准备标记，下一次趣问必须重新建立空白会话。
                 self.substate = {}
@@ -302,8 +376,16 @@ class WorkflowReportsMixin:
                 return ToolResult(
                     False,
                     f"任务 {TASK_LABELS[self.target]} 当前仍为 {current}/"
-                    f"{self.expected_count}，必须重新点击入口完成下一次",
+                    f"{self.expected_count}，必须重新点击入口完成下一次"
+                    f"（已连续 {self.zero_growth_rounds} 轮零增长）",
                 )
+        # 计数已推进到预期值，说明当前路径可以落账；清零零增长轮次。
+        # 若此前已进入零增长深度介入，说明模型找到的新路径有效，同样结束介入。
+        self.zero_growth_rounds = 0
+        self.zero_growth_target = None
+        self.zero_growth_escalations = 0
+        if getattr(self, "escalation_kind", "") == "zero_growth":
+            self.exit_takeover("计数已推进，模型找到的路径可以落账")
         self._merge_progress(merged_values, authoritative_keys)
         if self.terminal_restore:
             # 收尾快路径只能由福利页的任务计数确认：本地状态可能把实际没做的
@@ -312,7 +394,10 @@ class WorkflowReportsMixin:
             undone = [
                 key
                 for key in sorted(authoritative_keys)
-                if merged_values.get(key, 0) < TASK_TARGET_COUNTS.get(key, 3)
+                # 今日页面已确认未提供的任务不算未完成，否则真缺席的日子
+                # 永远无法收尾（12-06 做同款被判缺席后仍被当作待办）。
+                if key not in self.confirmed_unavailable_tasks
+                and merged_values.get(key, 0) < self._task_target(key)
             ]
             if undone:
                 self.terminal_restore = False
@@ -376,6 +461,8 @@ class WorkflowReportsMixin:
             self.extra_task_steps = 0
             self.phase = "open_exchange"
             self.substate = {}
+            if getattr(self, "takeover", False):
+                self.exit_takeover("新增任务巡查结束")
             return ToolResult(
                 True,
                 "新增任务巡查结束，进入兑换商城",
@@ -383,6 +470,7 @@ class WorkflowReportsMixin:
             )
         # 模型报告还有剩余任务并继续做：给它一个新的有界窗口。
         self.extra_task_steps = 0
+        self.extra_task_idle_steps = 0
         return ToolResult(
             True,
             "已记录剩余新增任务，继续在应用内完成；完成后回到福利中心再次报告",

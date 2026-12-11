@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .constants import DEFAULT_STATE_PATH
 from .config import Config
-from .constants import DEFAULT_TIMEZONE
+from .constants import DEFAULT_TIMEZONE, FAILURE_ALERT_AUTO_CLOSE_SECONDS
 from .state import read_daily_state
 
 def _redact_failure_text(value: Any, config: Config | None) -> str:
@@ -28,6 +28,22 @@ def _redact_failure_text(value: Any, config: Config | None) -> str:
         if secret:
             text = text.replace(secret, "<已隐藏>")
     return text
+
+
+def _failure_alert_auto_close_seconds() -> int:
+    """失败窗口的自动关闭秒数；0 表示不自动关闭。
+
+    默认 5 分钟：足够人看到报告，又不会让 systemd 认为服务永远在运行。
+    调试时可用 YUANBAO_FAILURE_ALERT_SECONDS=0 关掉自动关闭。
+    """
+    raw = os.environ.get("YUANBAO_FAILURE_ALERT_SECONDS")
+    if raw is None:
+        return FAILURE_ALERT_AUTO_CLOSE_SECONDS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return FAILURE_ALERT_AUTO_CLOSE_SECONDS
+    return max(0, value)
 
 
 def build_failure_report(config: Config | None, error: BaseException) -> str:
@@ -173,6 +189,14 @@ def show_failure_alert(config: Config | None, error: BaseException) -> None:
         )
         copy_button.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         root.protocol("WM_DELETE_WINDOW", root.destroy)
+        # 无人值守时必须能自己退出：窗口一旦无限阻塞，systemd 会认为服务仍在
+        # 运行（activating/start），timer 就再也不会排下一次——2026-12-09 03:36
+        # 失败后卡在这里，直接导致 12-10 整天没跑。报告同时已写入 stderr/日志，
+        # 自动关闭不会丢失信息。
+        auto_close_seconds = _failure_alert_auto_close_seconds()
+        if auto_close_seconds > 0:
+            with contextlib.suppress(Exception):
+                root.after(auto_close_seconds * 1000, root.destroy)
         root.mainloop()
     except Exception as exc:
         # 没有图形会话或 Tk 后端异常时，不能覆盖原始任务错误。

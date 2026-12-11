@@ -46,6 +46,27 @@ DEFAULT_MAX_RETRIES = 3
 
 DEFAULT_RETRY_COOLDOWN = 10
 
+# 网关 5xx/限流属于上游瞬态故障：退避按 1x/2x/4x 递增，单次等待封顶 60 秒。
+# 固定 10 秒冷却会在抖动结束前就烧光重试预算（12-06 实测连续 12 次请求全 500）。
+TRANSIENT_RETRY_MAX_WAIT_SECONDS = 60
+
+# 瞬态故障单独计数，容忍上限高于普通动作失败：6 次退避累计约 4 分钟，
+# 足以覆盖网关冷启动/后端切换，又不至于无限挂住。
+TRANSIENT_MAX_RETRIES = 6
+
+# 失败报告窗口的自动关闭时间（秒）。窗口是模态阻塞的，若无人关闭会让
+# systemd 认为 oneshot 服务仍在运行，timer 不再排下一次（2026-12-09 事故）。
+FAILURE_ALERT_AUTO_CLOSE_SECONDS = 300
+
+# 网关持续故障的总预算（秒）。超过就先放弃本轮，把机会留给晚些时候的重试，
+# 不要把整轮时间耗在必然失败的退避上：2026-12-10 实测 73 分钟零进展，
+# 单次请求超时 180s × 内层 3 次就已经把预算烧光。
+GATEWAY_DOWN_BUDGET_SECONDS = 900
+
+# ADB 目标失效（设备换 IP / 容器重启）后的重连上限。
+# 每次重连都会重新读 waydroid status 拿当前地址，正常一天最多用一两次。
+DEVICE_REFRESH_MAX_ATTEMPTS = 5
+
 
 DEFAULT_MAX_STEPS = 260
 
@@ -206,6 +227,12 @@ VLM_TAKEOVER_MIN_STEPS = 2
 EXTRA_TASK_STEP_LIMIT = 24
 
 
+# 巡查阶段连续这么多步没有“新增收获”（既没发现新任务入口、也没推进任何
+# 计数）就收尾。实测模型会反复重做已完成的固定任务（tap→发送→等待→领奖
+# →返回），把 24 步预算全部空转掉；这个守卫让白耗从 24 步降到 6 步。
+EXTRA_TASK_IDLE_LIMIT = 6
+
+
 EXTRA_TASK_REPORT_LIMIT = 4
 
 
@@ -229,6 +256,32 @@ EXTRA_TASK_FORBIDDEN_MARKERS = (
 
 
 LOCAL_FAILURE_TAKEOVER_THRESHOLD = 2
+
+
+# 同一任务连续多轮“动作全部成功但福利页计数零增长”说明当前路径落不了账。
+# 这不是终止信号，而是要求 VLM 换策略的信号：阈值到达时把诊断结论写进
+# 接管上下文，交给模型按最新截图重新判断入口，而不是由本地直接抛错。
+ZERO_GROWTH_ESCALATE_ROUNDS = 2
+
+
+# 零增长连续触发 VLM 深度介入仍无改善的次数上限。只有模型也用尽机会后
+# 才真正终止本轮，避免把“本地看不懂”误当成“无解”。
+ZERO_GROWTH_MAX_ESCALATIONS = 3
+
+
+# 福利 WebView 无障碍树连续不可用时，入口定位、卡片识别和计数读取全部失效。
+# 同样交给 VLM：告诉它“本地语义失效、坐标不可信”，让它决定是重开页面、
+# 滚动等待恢复，还是直接凭截图完成操作。
+BLIND_OBSERVATION_ESCALATE_STREAK = 6
+
+
+# 无障碍树持续失明且 VLM 介入后仍未恢复的次数上限。
+BLIND_OBSERVATION_MAX_ESCALATIONS = 3
+
+
+# 深度介入（escalation）期间给 VLM 的步数预算比普通接管更宽：这类场景
+# 需要模型连续观察、尝试多种手段恢复页面，而不是两三步就交回本地。
+VLM_ESCALATION_STEP_LIMIT = 24
 
 
 # 任务完成回写福利页需要短暂等待；轮询页面计数通常比固定 sleep 更快。
@@ -319,19 +372,26 @@ UI_DUMP_READ_DELAY = 0.25
 UI_DUMP_OPTIONS = ("--compressed",)
 
 
+# 福利中心是 Chromium WebView，页面持续重绘（动画、异步加载）时 uiautomator
+# 会一直等不到 idle state 直到超时。这里给足重试预算：多等几秒换取一次可用
+# 的语义树，远比退化成纯截图划算——截图回退会改变图片 hash、触发换页，
+# 从而打断提示词前缀缓存，让整轮请求按全价重算（实测命中率掉到 25%）。
+#
+# 注意：这个值是“重新观测”的轮数，内层 ui_dump 只做单次 dump。两层都按
+# attempts 重试会造成 3×3×10s = 90s/观测，把整轮任务拖死（实测 4 步耗 20 分钟）。
+WEBVIEW_UI_DUMP_ATTEMPTS = 2
+
+
+WEBVIEW_UI_DUMP_TIMEOUT = 8
+
+
+WEBVIEW_UI_DUMP_RETRY_DELAY = 1.0
+
+
 # 福利中心 WebView 的 Activity 标记。元宝 2.88 之后把福利页搬到了
 # .biz.welfare.ui.WelfareWebActivity，旧的 com.tencent.yuanbao.mp.components
 # .websdk.ext.ui.WebBrowserActivity 仍会出现在其它站内页，两者都要认。
 WELFARE_ACTIVITY_MARKERS = ("webbrowseractivity", "welfarewebactivity")
-
-
-WEBVIEW_UI_DUMP_ATTEMPTS = 1
-
-
-WEBVIEW_UI_DUMP_TIMEOUT = 6
-
-
-WEBVIEW_UI_DUMP_RETRY_DELAY = 1.5
 
 
 ANDROID_WARNING_CHECK_INTERVAL = 3.0
@@ -359,7 +419,11 @@ ADB_TRANSPORT_FAILURE_MARKERS = (
     "adb 超时",
     "adb: device offline",
     "device offline",
+    # 容器重启换 IP 后旧 serial 直接消失，这是传输层故障而不是页面观测失败。
+    "not found",
+    "no devices",
     "cannot connect to",
+    "connection refused",
     "transport endpoint is not connected",
     "broken pipe",
 )
@@ -509,6 +573,45 @@ MAX_HISTORY_SUMMARY_CHARS = 1200
 MAX_HISTORY_RESULT_CHARS = 1200
 
 
+# transcript 的 token 预算（仅统计当前 transcript，不含 system 与工具表）。
+#
+# 缓冲必须给得足够大：淘汰会改写序列头部，那一刻起整段前缀全部按全价重算。
+# 实测一次断裂的代价约等于 0.9×上下文，而多留一张历史截图在后续每次都只多
+# 花 1105×0.1=110 token——留 40 轮也才 4.4k，远小于一次断裂。所以真正要
+# 优化的是“永不改写”，不是“上下文别太大”。
+#
+# 40k 让正常一天（约 12 页 / 20k 上下文）完全不会触发淘汰；只有异常长跑
+# （几十页以上）才会淘汰一次，把断裂摊到整轮里。
+MAX_TRANSCRIPT_TOKENS = 11000
+
+
+# 触发淘汰的上下文上限（估算值，比实际 token 低约 1.5 倍）。
+#
+# 淘汰跨度必须拉宽：每淘汰一次就要重写序列头部，整段前缀按全价重算（0.9×当前
+# 上下文）。设目标 T、触发 H，则单步成本 ≈ 0.125×(H/2) + g + 0.9·T·g/(H−T)：
+#   H/T=1.5 时断裂项恒为 1.8g，几乎与 T 无关，淘汰就成了固定税；
+#   H/T≈3.6 时断裂项降到 0.45g，同样的上下文体积能省掉 3/4 的断裂成本。
+# 2026-12-06 实测：目标 48k/触发 72k 时上下文涨到 108k，68 次请求成本 986,710，
+# 其中 3 次淘汰各浪费约 66k。这里把目标压到 11k、触发拉到 40k。
+TRANSCRIPT_TRIM_TRIGGER = 40000
+
+
+# 写进模型上下文的无障碍层级最大字符数。
+#
+# compact_ui 原上限 14000 字符，每行还是 text/content-desc/resource-id/class/
+# clickable/enabled/bounds 七个字段的 JSON——实测单页观测因此达到 6600 token，
+# 而其中图片只占 1105。层级里真正被用到的只有文本、content-desc、边界和是否
+# 可点，其余字段对决策没有信息量。
+#
+# 关键：这里是**写入时**就栽小，不是事后删除。事后再删会改写已有消息、让整段
+# 前缀缓存作废；写入时少写几百 token，后续每次请求的缓存读也小一点。
+MODEL_UI_MAX_CHARS = 3000
+
+
+# 兼容旧配置：按页数粗算的等价上限，仅用于日志与测试断言。
+MAX_TRANSCRIPT_PAGES = 8
+
+
 # 福利任务入口可能打开站内活动 WebView；这是已知误触，需要自动关回福利中心。
 # 注意：“活动小窗”是常驻右上角的悬浮图标（3x3 像素级装饰节点），福利中心本身
 # 也带它，不能作为活动页证据。只有真正的活动内容语义才能判定为活动页。
@@ -565,6 +668,23 @@ NEW_WELFARE_DAILY_TASKS = ("writing", "photo_question", "image")
 
 
 FORCED_DAILY_TASKS = TASK_ORDER
+
+
+# 视觉报告里“看不到做同款”连续多少次才允许判定今日未提供。
+#
+# 做同款的任务行会随福利页滚动进出视口，单次漏报不能当缺席证据（曾因此让整项
+# 3 次任务一次都没跑）；但页面确实不提供时又必须能收敛，否则会一直空转重试。
+# 取 3 次：单次抖动、换一屏都能被过滤，真缺席在三次完整读取后仍成立。
+SAME_TEMPLATE_ABSENT_CONFIRMATIONS = 3
+
+
+# 视觉报告把已完成计数读回较小值时，需要连续多少次才允许采信。
+#
+# 同一天内福利页任务计数只增不减，因此"从 3 掉到 0"几乎总是读图失败：
+# 无障碍树不可用时模型靠截图读，漏掉一个已完成任务行就会报 0。直接采信会把
+# 整项已完成的任务重做一遍（12-06 22:35 实测：question 3/3 被读成 0/1 后
+# 重新进入 open_target 准备重做）。取 2 次即可区分"读错"与"确实没做"。
+PROGRESS_REGRESSION_CONFIRMATIONS = 2
 
 
         # 状态文件只是恢复优化，不能阻断当前已经完成的页面操作。

@@ -89,6 +89,14 @@ class WorkflowGuardsMixin:
             result = self._parse_daily_ability_verification(args, observation)
         elif name == "report_exchange":
             result = self._parse_exchange_report(args, observation)
+        elif name == "report_extra_tasks":
+            result = (
+                self._parse_extra_tasks_report(args, observation)
+                if self.phase == "extra_tasks"
+                else ToolResult(
+                    False, "report_extra_tasks 只在新增任务巡查阶段使用"
+                )
+            )
         elif name == "complete_task":
             result = self._complete_task_assertions()
         else:
@@ -119,7 +127,7 @@ class WorkflowGuardsMixin:
                     )
         if self.recovering:
             self.finish_recovery(f"{name} 执行成功")
-        if name in {"report_tasks", "complete_task"}:
+        if name in {"report_tasks", "complete_task", "report_extra_tasks"}:
             return result
         return self._after_successful_action(name, args, result)
 
@@ -447,7 +455,11 @@ class WorkflowGuardsMixin:
             if not self.substate.get("image", False):
                 return ToolResult(False, "尚未选择图片，不能确认图片")
         if name == "wait_5s" and self.target in TASK_STEPS:
-            if not self.substate.get("sent", False):
+            # 执行层已明确处于生成态时，等待本身不会提交任何内容；
+            # 子步骤标志可能因上一动作由模型完成而滞后，不能因此拒绝等待。
+            if not self.substate.get("sent", False) and not getattr(
+                self.executor, "pending_generation", False
+            ):
                 if self.target == "photo_question" and self.substate.get("confirmed", False):
                     # 拍题有的版本确认图片后自动提交；若当前版本仍显示发送按钮，不能跳过。
                     if self.executor._find_send(observation) is not None:

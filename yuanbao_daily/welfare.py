@@ -15,6 +15,7 @@ from .constants import (
     NEW_WELFARE_DAILY_TASKS,
     PACKAGE_NAME,
     TASK_ENTRY_ROW_MARKERS,
+    TASK_TARGET_COUNTS,
 )
 from .models import (
     Node,
@@ -210,7 +211,9 @@ def _question_card_progress_parts(
     """读取趣问元宝卡片或每日任务行的 (已完成/目标) 数字。"""
     if observation.stage != "welfare" or not observation.nodes:
         return None
-    title = find_node(observation.nodes, QUESTION_CARD_TITLE)
+    title = find_node(observation.nodes, QUESTION_CARD_TITLE) or find_node(
+        observation.nodes, "点击查看趣味内容"
+    )
     if title is not None and title.bounds.height > 0:
         title_bounds = title.interaction_bounds
         parts: list[tuple[int, str]] = []
@@ -238,6 +241,20 @@ def _question_card_progress_parts(
         match = re.search(r"([0-9])\s*/\s*([0-9])", title.text)
         if match is not None:
             return int(match.group(1)), int(match.group(2))
+
+    # 新账号或单次趣问卡完成后，卡片标题“趣问元宝得积分”旁直接显示“已领取”/“已完成”。
+    card_header = find_node(observation.nodes, "趣问元宝得积分")
+    if card_header is not None and card_header.bounds.height > 0:
+        header_bounds = card_header.interaction_bounds
+        header_tail = " ".join(
+            node.searchable
+            for node in observation.nodes
+            if node.bounds.area > 0
+            and node.bounds.left >= header_bounds.right - 8
+            and header_bounds.top - 24 <= node.bounds.top <= header_bounds.bottom + 24
+        )
+        if any(marker in header_tail for marker in ("已领取", "已完成")):
+            return 1, 1
 
     # 旧式福利页不渲染推荐问题卡片，而是直接显示“问元宝任意问题，
     # 已完成 x/N”任务行。该分母每天可能变化，不能继续使用默认目标次数。
@@ -271,31 +288,28 @@ def parse_question_card_progress(observation: Observation) -> int | None:
     return progress[0] if progress is not None else None
 
 
-def parse_local_welfare_progress(observation: Observation) -> dict[str, Any] | None:
-    """从新版福利层级读取任务目录与计数，兼容裁切到零面积的 WebView 节点。"""
+def _parse_local_welfare(
+    observation: Observation,
+) -> tuple[dict[str, Any] | None, dict[str, int]]:
+    """从新版福利层级同时读取任务进度、目录以及每项任务实际分母目标。"""
     if observation.stage != "welfare" or not observation.nodes:
-        return None
+        return None, {}
     nodes = tuple(observation.nodes)
     searchable_nodes = tuple(
         node for node in nodes if node.text.strip() or node.content_desc.strip()
     )
     progress: dict[str, int] = {}
+    targets: dict[str, int] = {}
     available: list[str] = []
-    question_progress = parse_question_card_progress(observation)
-    if question_progress is not None:
-        progress["question"] = question_progress
+    question_parts = _question_card_progress_parts(observation)
+    if question_parts is not None:
+        progress["question"], targets["question"] = question_parts
         available.append("question")
-    count_patterns = {
-        "question": re.compile(r"(?:已完成|完成)?\s*([0-9]+)\s*/\s*([0-9]+)"),
-        "writing": re.compile(r"(?:已完成|完成)?\s*([0-3])\s*/\s*3"),
-        "image": re.compile(r"(?:已完成|完成)?\s*([0-3])\s*/\s*3"),
-        "photo_question": re.compile(r"(?:已完成|完成)?\s*([0-3])\s*/\s*3"),
-        "same_template": re.compile(r"(?:已完成|完成)?\s*([0-3])\s*/\s*3"),
-    }
+    count_pattern = re.compile(r"(?:已完成|完成)?\s*([0-9]+)\s*/\s*([0-9]+)")
     for key, markers in TASK_ENTRY_ROW_MARKERS.items():
         if key == "question" and "question" in progress:
             continue
-        count_pattern = count_patterns[key]
+        max_target = TASK_TARGET_COUNTS.get(key, 3)
         label_nodes = [
             node
             for node in searchable_nodes
@@ -309,10 +323,11 @@ def parse_local_welfare_progress(observation: Observation) -> dict[str, Any] | N
             match = count_pattern.search(label.searchable)
             if match is not None:
                 current = int(match.group(1))
-                target = int(match.group(2)) if key == "question" else 3
-                if key == "question" and (current > target or target <= 0):
+                target = int(match.group(2))
+                if target <= 0 or target > max_target or current > target:
                     continue
                 progress[key] = current
+                targets[key] = target
                 break
         if key in progress:
             available.append(key)
@@ -327,8 +342,8 @@ def parse_local_welfare_progress(observation: Observation) -> dict[str, Any] | N
                 if candidate_match is None:
                     continue
                 current = int(candidate_match.group(1))
-                target = int(candidate_match.group(2)) if key == "question" else 3
-                if key == "question" and (current > target or target <= 0):
+                target = int(candidate_match.group(2))
+                if target <= 0 or target > max_target or current > target:
                     continue
                 candidate_bounds = candidate.bounds
                 if candidate_bounds.area <= 0 or label_bounds.area <= 0:
@@ -342,20 +357,39 @@ def parse_local_welfare_progress(observation: Observation) -> dict[str, Any] | N
                     nearby_counts.append(
                         (
                             abs(candidate_bounds.center[1] - label_bounds.center[1]),
-                            candidate_match,
+                            current,
+                            target,
                         )
                     )
             if nearby_counts:
-                _, match = min(nearby_counts, key=lambda item: item[0])
-                progress[key] = int(match.group(1))
+                _, current, target = min(nearby_counts, key=lambda item: item[0])
+                progress[key] = current
+                targets[key] = target
                 break
+        if key == "same_template" and key not in progress:
+            if any(
+                label.text.strip().endswith(("，已完成", ",已完成", "已完成"))
+                for label in label_nodes
+            ):
+                progress[key] = 1
+                targets[key] = 1
         # “做同款”入口只有在当前福利页明确显示累计进度时才是每日任务；
         # 单独出现的推荐模板按钮不加入任务目录。
         if key != "same_template" or key in progress:
             available.append(key)
     if not progress and not available:
-        return None
-    return {"available_tasks": available, **progress}
+        return None, {}
+    return {"available_tasks": available, **progress}, targets
+
+
+def parse_local_welfare_progress(observation: Observation) -> dict[str, Any] | None:
+    """从新版福利层级读取任务目录与计数，兼容裁切到零面积的 WebView 节点。"""
+    return _parse_local_welfare(observation)[0]
+
+
+def parse_local_welfare_targets(observation: Observation) -> dict[str, int]:
+    """读取新版福利层级中每项每日任务括号里的分母目标次数（如 (0/1) → 1）。"""
+    return _parse_local_welfare(observation)[1]
 
 
 def merge_supplemental_task_progress(

@@ -1,6 +1,7 @@
 .env
 .env.*
 !.env.example
+!.env.b.example
 __pycache__/
 *.py[cod]
 .venv/
@@ -9,6 +10,7 @@ waydroid_script/
 *.apk
 运行日志/
 .yuanbao_daily_state.json*
+.yuanbao_daily_state*.json
 *.lock
 .pytest_cache/
 .coverage

@@ -179,9 +179,11 @@ class WorkflowRecoveryMixin:
         if self.recovering or self.takeover:
             return None
         if (
-            self.phase == "daily_ability_experience"
-            and getattr(self.executor, "pending_generation", False)
+            getattr(self.executor, "pending_generation", False)
+            and self.phase in {"perform", "claim", "daily_ability_experience"}
         ):
+            # 生成态是本地可验证的明确状态：先等待再领取，不能把
+            # claim_reward 连续失败两次后交给视觉模型做同样的等待。
             return "wait_5s"
         if (
             self.phase == "daily_ability_experience"
@@ -248,6 +250,14 @@ class WorkflowRecoveryMixin:
             return "confirm_image"
         if kind == "same_template" and not self.substate.get("template_clicked"):
             return "tap"
+        if (
+            self.substate.get("input_prerequisite")
+            and not self.substate.get("input")
+            and self.executor._find_input(observation) is not None
+        ):
+            # 发送因空输入失败时，执行层已经明确要求先填固定文本。先本地补上
+            # 再发送，等价于接管后模型做的恢复动作，不需要额外视觉请求。
+            return "input_test_prompt"
         # 做同款直接提交模板自带的内容：模板详情页已经填好了模板提示词和
         # 参考图，改写输入框会丢掉模板信息，福利页的“做同款 x/3”不会计数。
         if not self.substate.get("sent"):

@@ -14,20 +14,39 @@ from typing import Any
 
 from .config import Config
 from .constants import (
+    BLIND_OBSERVATION_ESCALATE_STREAK,
+    BLIND_OBSERVATION_MAX_ESCALATIONS,
     DAILY_ABILITY_EXPERIENCE_TOOLS,
     DAILY_ABILITY_RULE_NAME,
     DAILY_ABILITY_TOOLS,
+    DEVICE_REFRESH_MAX_ATTEMPTS,
     EXTRA_TASK_STEP_LIMIT,
+    GATEWAY_DOWN_BUDGET_SECONDS,
+    EXTRA_TASK_IDLE_LIMIT,
     LOCAL_DETERMINISTIC_TOOLS,
     PACKAGE_NAME,
     PROGRESS_REFRESH_POLL_INTERVAL,
     PROGRESS_REFRESH_TIMEOUT,
     STABLE_MISSING_TASK_SCROLLS,
+    TASK_LABELS,
+    TASK_ORDER,
+    TRANSIENT_MAX_RETRIES,
+    TRANSIENT_RETRY_MAX_WAIT_SECONDS,
     VISUAL_NAVIGATION_TOOLS,
     VISUAL_REPLAN_MAX_ATTEMPTS,
     VLM_TAKEOVER_MIN_STEPS,
+    ZERO_GROWTH_ESCALATE_ROUNDS,
+    ZERO_GROWTH_MAX_ESCALATIONS,
 )
-from .errors import AgentError, ModelAccessError, RetryLimitExceeded
+from .device import is_adb_transport_failure
+from .errors import (
+    AgentError,
+    BlindObservationStalled,
+    ModelAccessError,
+    RetryLimitExceeded,
+    TransientModelError,
+    ZeroGrowthStalled,
+)
 from .executor import ToolExecutor
 from .models import Observation, ToolResult
 from .ui import (
@@ -76,18 +95,48 @@ class TaskLoop:
         self.workflow = workflow
         self.model = model
         self.failures = 0
+        # 网关瞬态故障独立计数：成功一次即视为上游已恢复并清零。
+        self.transient_failures = 0
+        # ADB 目标失效后的重连次数；容器每换一次 IP 只需一次。
+        self.device_refresh_attempts = 0
+        # 网关从什么时候开始持续故障；拿到一次正常响应就清零。
+        self.gateway_down_since: float | None = None
         self.previous_state: str | None = None
         self.previous_action: str | None = None
         self.recent_action: dict[str, Any] | None = None
         self.visual_replan_attempts = 0
         self.visual_replan_phase: tuple[str, str | None] | None = None
         self.visual_replan_reason = ""
+        self.visual_replan_failed_taps: list[tuple[tuple[int, int], str]] = []
         self.stable_missing_scrolls = 0
         self.last_scroll_catalog_signature: tuple[tuple[Any, ...], ...] | None = None
         self.last_visual_action: str | None = None
+        # 无障碍树连续不可用的观测次数；达到阈值即中止并提示先恢复设备观测。
+        self.blind_observation_streak = 0
+        self.blind_observation_stage = ""
         # 最近动作及结果会带给接管中的 VLM；本地动作的结果默认不回放，
         # 但页面变化时这些失败原因正是模型换策略所需的信息。
         self.recent_attempts: list[dict[str, Any]] = []
+
+    def _reconnect_device(self) -> bool:
+        """ADB 目标失效时重新发现设备并连接。
+
+        Waydroid 容器重启会换掉容器 IP（192.168.240.x → 192.168.242.x），
+        旧 serial 立刻 not found。这里重新读一次 waydroid status 拿当前地址，
+        再 connect，避免把一次容器重启当成整轮失败。
+        """
+        device = getattr(self.executor, "device", None)
+        refresh = getattr(device, "refresh_serial", None)
+        if refresh is None:
+            return False
+        self.device_refresh_attempts += 1
+        if self.device_refresh_attempts > DEVICE_REFRESH_MAX_ATTEMPTS:
+            print("设备重连次数已达上限，交给上层重启会话")
+            return False
+        try:
+            return bool(refresh())
+        except Exception:
+            return False
 
     def run(self) -> bool:
         """执行每日任务主循环；返回 True 表示本轮已全部完成。"""
@@ -95,6 +144,19 @@ class TaskLoop:
             try:
                 reconciled = self._reconcile_phase(step)
             except AgentError as exc:
+                # 设备换地址是传输层问题，不是页面观测失败。Waydroid 容器重启后
+                # IP 会从 192.168.240.x 变成 192.168.242.x，旧 serial 立刻失效；
+                # 此时应当重新发现并连接，而不是按"观测失败"计数把整轮判死
+                # （2026-12-08 00:47 就是这样在 step 73 挂掉的）。
+                if is_adb_transport_failure(exc):
+                    if self._reconnect_device():
+                        print(
+                            f"步骤 {step}：ADB 目标已失效，已重新连接设备，继续观测"
+                        )
+                        continue
+                    # 重连也不成功说明容器已经不在了：直接上抛，让上层清理会话
+                    # 并按传输故障退出（可被 systemd 重启），不要包装成重试耗尽。
+                    raise
                 # WebView 重绘期间 uiautomator 可能暂时没生成 XML 文件；
                 # 这是观测瞬态失败，不应直接终止整轮任务。
                 self.failures += 1
@@ -135,6 +197,47 @@ class TaskLoop:
                 ) from exc
             except RetryLimitExceeded:
                 raise
+            except TransientModelError as exc:
+                # 网关 5xx/限流是上游瞬态故障，和编排失败分开计数：不计入
+                # self.failures，否则一次抖动就会耗尽动作重试预算（12-06 现场）。
+                self.transient_failures += 1
+                if self.gateway_down_since is None:
+                    self.gateway_down_since = time.monotonic()
+                print(
+                    f"步骤 {step}：网关瞬态故障（{str(exc)[:120]}），"
+                    f"第 {self.transient_failures}/{TRANSIENT_MAX_RETRIES} 次，退避后重试"
+                )
+                down_seconds = time.monotonic() - self.gateway_down_since
+                if down_seconds > GATEWAY_DOWN_BUDGET_SECONDS:
+                    # 网关不是"抖一下"，是整体不可用。继续退避只会把整轮时间
+                    # 烧在必然失败的请求上（12-10 实测 73 分钟零进展）。
+                    raise RetryLimitExceeded(
+                        f"视觉模型网关持续不可用 {down_seconds / 60:.0f} 分钟，"
+                        "先结束本轮以保留晚些时候重试的机会",
+                        phase=self.workflow.phase,
+                        target=self.workflow.target or "",
+                        step=step,
+                        failures=self.failures,
+                        recent_action=self.recent_action,
+                        observation=observation,
+                    ) from exc
+                if self.transient_failures > TRANSIENT_MAX_RETRIES:
+                    raise RetryLimitExceeded(
+                        f"视觉模型网关连续瞬态故障 {self.transient_failures} 次，超过容忍上限",
+                        phase=self.workflow.phase,
+                        target=self.workflow.target or "",
+                        step=step,
+                        failures=self.failures,
+                        recent_action=self.recent_action,
+                        observation=observation,
+                    ) from exc
+                wait = min(
+                    TRANSIENT_RETRY_MAX_WAIT_SECONDS,
+                    self.config.retry_cooldown_seconds
+                    * (2 ** (self.transient_failures - 1)),
+                )
+                time.sleep(wait)
+                continue
             except AgentError as exc:
                 self.failures += 1
                 print(f"步骤 {step}：模型动作解析失败（{str(exc)[:160]}）")
@@ -162,6 +265,9 @@ class TaskLoop:
                 if self.config.retry_cooldown_seconds:
                     time.sleep(self.config.retry_cooldown_seconds)
                 continue
+            # 拿到决策即证明上游网关已恢复，瞬态计数清零，避免跨故障累计误杀。
+            self.transient_failures = 0
+            self.gateway_down_since = None
             if self._apply_result(
                 step, observation, current_state, catalog_signature, action
             ):
@@ -235,16 +341,20 @@ class TaskLoop:
             observation.ui, observation.image, observation.activity
         )
         catalog_signature = workflow.task_catalog_signature(observation)
+        self._track_observation_health(step, observation)
         phase_key = (workflow.phase, workflow.target)
         if phase_key != self.visual_replan_phase:
             self.visual_replan_attempts = 0
             self.visual_replan_reason = ""
+            self.visual_replan_failed_taps = []
             self.stable_missing_scrolls = 0
             self.last_scroll_catalog_signature = None
             self.last_visual_action = None
             self.visual_replan_phase = phase_key
         elif self.last_visual_action == "swipe":
-            if workflow.can_conclude_target_unavailable(observation):
+            if workflow.can_conclude_target_unavailable(
+                observation, stable_scrolls=self.stable_missing_scrolls
+            ):
                 # WebView 滚动后常有一两次空无障碍树；只要最新完整目录仍
                 # 明确没有目标，就累计稳定缺失次数，不让瞬态空树重新开始。
                 self.stable_missing_scrolls += 1
@@ -255,9 +365,13 @@ class TaskLoop:
                 self.stable_missing_scrolls = 0
         if (
             self.stable_missing_scrolls >= STABLE_MISSING_TASK_SCROLLS
-            and workflow.can_conclude_target_unavailable(observation)
+            and workflow.can_conclude_target_unavailable(
+                observation, stable_scrolls=self.stable_missing_scrolls
+            )
         ):
-            workflow.skip_unavailable_target(observation)
+            workflow.skip_unavailable_target(
+                observation, stable_scrolls=self.stable_missing_scrolls
+            )
             self._reset_progress(current_state)
             return None
         if workflow.reconcile_return_to_welfare(observation):
@@ -293,11 +407,106 @@ class TaskLoop:
         )
         return observation
 
+    def _track_observation_health(self, step: int, observation: Observation) -> None:
+        """无障碍树持续不可用时，把“本地语义失效”交给 VLM 深度介入。
+
+        福利 WebView 的无障碍树一旦读不到，入口语义定位、推荐问题卡片识别
+        和任务计数读取会同时失效。这里不直接终止，而是明确告诉模型“本地
+        看不见、坐标不可信”，让它决定是等待恢复、重开页面还是凭截图操作。
+        只有 VLM 多次介入后树仍然不可用，才真正中止并保留诊断。
+        """
+        workflow = self.workflow
+        if observation.nodes:
+            if self.blind_observation_streak:
+                self.blind_observation_streak = 0
+                self.blind_observation_stage = ""
+            # 树恢复说明观测故障已解除，清掉深度介入计数。
+            if getattr(workflow, "blind_escalations", 0):
+                workflow.blind_escalations = 0
+            return
+        # 聊天页/系统页的树本来就可能很薄；只统计确实需要语义的福利页。
+        if not is_welfare_activity(observation.activity):
+            return
+        self.blind_observation_streak += 1
+        self.blind_observation_stage = observation.stage or "未知"
+        if self.blind_observation_streak < BLIND_OBSERVATION_ESCALATE_STREAK:
+            return
+        # 已达到介入阈值：先让 VLM 试，恢复后再重新计数。
+        self.blind_observation_streak = 0
+        if getattr(workflow, "escalation_kind", "") == "blind_observation":
+            # 同一次深度介入尚未结束，不重复触发。
+            return
+        escalations = getattr(workflow, "blind_escalations", 0) + 1
+        if escalations > BLIND_OBSERVATION_MAX_ESCALATIONS:
+            raise BlindObservationStalled(
+                f"福利页无障碍树在 {BLIND_OBSERVATION_MAX_ESCALATIONS} 次 VLM 深度介入后"
+                "仍然不可用，入口语义定位、卡片识别与计数读取始终失效；"
+                "此时任何按截图的点击都无法确认是否落在有效入口上。"
+                "请先恢复设备观测（重启应用或 Waydroid 会话）后重试",
+                phase=getattr(workflow, "phase", ""),
+                target=getattr(workflow, "target", "") or "",
+                step=step,
+                failures=self.failures,
+                recent_action=self.recent_action,
+                observation=observation,
+            )
+        workflow.blind_escalations = escalations
+        workflow.enter_escalation(
+            "blind_observation",
+            f"福利页无障碍树连续 {BLIND_OBSERVATION_ESCALATE_STREAK} 次不可用"
+            f"（最近阶段={self.blind_observation_stage}），"
+            f"这是第 {escalations}/{BLIND_OBSERVATION_MAX_ESCALATIONS} 次介入；"
+            "本地语义定位与计数读取均已失效，请完全依据截图判断并考虑先恢复页面",
+        )
+
+    def _check_zero_growth(self, step: int, observation: Observation) -> None:
+        """同一任务连续多轮零增长时触发 VLM 深度介入，而不是直接中止。
+
+        零增长说明当前执行路径落不了账，但“哪条路径才记账”正是需要模型看
+        截图判断的问题。本地只负责识别停滞并把诊断结论交给模型；模型多次
+        介入后仍无改善才终止本轮。
+        """
+        workflow = self.workflow
+        rounds = getattr(workflow, "zero_growth_rounds", 0)
+        if not isinstance(rounds, int) or rounds < ZERO_GROWTH_ESCALATE_ROUNDS:
+            return
+        if getattr(workflow, "escalation_kind", "") == "zero_growth":
+            # 同一次深度介入尚未结束，等模型用完预算再重新评估。
+            return
+        target = getattr(workflow, "zero_growth_target", None) or getattr(
+            workflow, "target", ""
+        ) or ""
+        label = TASK_LABELS.get(target, target or "当前任务")
+        escalations = getattr(workflow, "zero_growth_escalations", 0) + 1
+        if escalations > ZERO_GROWTH_MAX_ESCALATIONS:
+            raise ZeroGrowthStalled(
+                f"任务「{label}」在 {ZERO_GROWTH_MAX_ESCALATIONS} 次 VLM 深度介入后"
+                f"仍然零增长（累计 {rounds} 轮动作成功但计数未涨），"
+                "模型换策略也未能找到可落账的路径。"
+                "已中止本轮以保留现场，不再继续消耗剩余步数",
+                phase=getattr(workflow, "phase", ""),
+                target=target,
+                step=step,
+                failures=self.failures,
+                recent_action=self.recent_action,
+                observation=observation,
+            )
+        workflow.zero_growth_escalations = escalations
+        # 触发后清零本轮计数：模型换策略后重新给足观察窗口。
+        workflow.zero_growth_rounds = 0
+        workflow.enter_escalation(
+            "zero_growth",
+            f"任务「{label}」已连续 {rounds} 轮完整执行成功，但福利页计数一次未涨"
+            f"（第 {escalations}/{ZERO_GROWTH_MAX_ESCALATIONS} 次介入）；"
+            "当前入口或操作方式不被元宝记账，请重新判断真正会记账的完成方式",
+        )
+
+
     def _reset_progress(self, current_state: str) -> None:
-        """对账成功后清空失败与重规划计数。"""
         self.failures = 0
         self.visual_replan_attempts = 0
         self.visual_replan_reason = ""
+        self.visual_replan_failed_taps = []
         self.stable_missing_scrolls = 0
         self.last_scroll_catalog_signature = None
         self.last_visual_action = None
@@ -326,6 +535,8 @@ class TaskLoop:
             # 页面已经回到预期且本地步骤重新适用时，尽快退出接管以省请求。
             # 但接管刚进入时必须给模型连续两步，并且最近一步确实成功；
             # 否则会立刻退回同一个失败动作，接管形同虚设。
+            # 深度介入期间不套用这条：本地已确认失效，交回控制权只会回到
+            # 同一条零增长路径。
             expected = workflow.expected_tool(observation)
             local_ready = (
                 expected is None
@@ -335,8 +546,10 @@ class TaskLoop:
             last_vlm_ok = bool(
                 self.recent_attempts and self.recent_attempts[-1].get("ok") is True
             )
+            escalating = bool(getattr(workflow, "escalation_kind", ""))
             if (
-                workflow.takeover_steps >= VLM_TAKEOVER_MIN_STEPS
+                not escalating
+                and workflow.takeover_steps >= VLM_TAKEOVER_MIN_STEPS
                 and not drift
                 and local_ready
                 and last_vlm_ok
@@ -387,6 +600,22 @@ class TaskLoop:
             # 立即交给 VLM，而不是反复跑同一个死脚本。
             if workflow.deterministic_step_applicable(forced_tool, observation):
                 return Action(forced_tool, {}, None, False, visual_navigation, context)
+            precondition = workflow.local_precondition_action(
+                forced_tool, observation
+            )
+            if precondition is not None:
+                print(
+                    f"本地步骤 {forced_tool} 暂不适用，"
+                    f"先执行确定性前置 {precondition[0]}"
+                )
+                return Action(
+                    precondition[0],
+                    precondition[1],
+                    None,
+                    False,
+                    visual_navigation,
+                    context,
+                )
             workflow.enter_takeover(
                 f"本地步骤 {forced_tool} 不适用于当前页面（阶段={observation.stage}）"
             )
@@ -465,6 +694,15 @@ class TaskLoop:
         """接管模式：模型按最新截图连续多步自由决策。"""
         workflow = self.workflow
         if not workflow.reserve_takeover_step():
+            if getattr(workflow, "escalation_kind", ""):
+                # 深度介入预算用尽：交回本地重新评估。若本地路径仍然零增长，
+                # _check_zero_growth 会再次触发介入，直到用完介入次数上限。
+                print(
+                    f"步骤 {step}：VLM 深度介入已用尽 "
+                    f"{workflow.escalation_steps} 步预算，交回本地重新评估"
+                )
+                workflow.exit_takeover("深度介入预算用尽")
+                return self._select_action(observation, step)
             raise RetryLimitExceeded(
                 f"VLM 接管 {workflow.takeover_steps} 步后仍未恢复可执行流程",
                 phase=workflow.phase,
@@ -479,16 +717,20 @@ class TaskLoop:
             f"（阶段={workflow.phase}，目标={workflow.target or '无'}，"
             f"第 {workflow.takeover_steps} 步）"
         )
+        failed_taps = self._active_failed_taps(observation.stage)
         context = (
             f"{workflow.context(observation)}\n{workflow.takeover_hint()}\n"
+            f"{self._failed_taps_hint(failed_taps)}"
             f"{self._recent_attempts_text()}"
         )
         allowed_tools = workflow.takeover_allowed_tools()
+        extra_kwargs = {"failed_taps": failed_taps} if failed_taps else {}
         name, args, call_id = self.model.next_tool(
             observation,
             context,
             forced_tool=None,
             allowed_tools=allowed_tools,
+            **extra_kwargs,
         )
         return Action(
             name,
@@ -539,11 +781,47 @@ class TaskLoop:
             )
         return "\n".join(lines)
 
+    def _active_failed_taps(self, stage: str) -> tuple[tuple[int, int], ...]:
+        """返回停留在同一页面阶段且尚未成功切换的最近失败点击坐标。"""
+        points = [
+            point
+            for point, failed_stage in getattr(self, "visual_replan_failed_taps", [])
+            if not failed_stage or failed_stage == stage
+        ]
+        return tuple(points[-3:])
+
+    @staticmethod
+    def _failed_taps_hint(failed_taps: tuple[tuple[int, int], ...]) -> str:
+        """在截图已标出红圈时补充文字说明，帮助视觉模型对齐偏移方向。"""
+        if not failed_taps:
+            return ""
+        coords = "、".join(f"({x}, {y})" for x, y in failed_taps)
+        return (
+            f"最新截图已用红色圆圈十字精确标出此前未命中的点击坐标 {coords}；"
+            "请对比红圈与目标按钮的上下左右偏移位置与像素距离，重新点击目标按钮中心。\n"
+        )
+
+    def _record_failed_tap(self, stage: str, result: ToolResult) -> None:
+        """记录停留在同页的失败 tap 坐标，供下一轮重规划在截图中可视化标注。"""
+        raw = result.data.get("failed_tap") if isinstance(result.data, dict) else None
+        if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+            return
+        result_stage = str(result.data.get("stage", ""))
+        if result_stage and stage and result_stage != stage:
+            return
+        point = (int(raw[0]), int(raw[1]))
+        history = self.__dict__.setdefault("visual_replan_failed_taps", [])
+        if (point, stage) not in history:
+            history.append((point, stage))
+            if len(history) > 3:
+                del history[:-3]
+
     def _select_visual_action(
         self, observation: Observation, context: str, visual_navigation: bool
     ) -> Action:
         """视觉导航阶段：入口、模板按钮和返回路径由模型按最新截图决定。"""
         workflow = self.workflow
+        failed_taps = self._active_failed_taps(observation.stage)
         visual_context = (
             f"{context}\n本轮是视觉导航；优先依据最新截图选择 tap、swipe 或 press_back，"
             "也可以调用 open_welfare/return_to_welfare 走高层导航。禁止复用历史坐标。"
@@ -555,6 +833,8 @@ class TaskLoop:
                 "请只依据这次最新截图重新规划，禁止重复相同动作或相同位置；"
                 "目标不可见时先滑动，浮层遮挡时先关闭，点击后必须等待并确认页面阶段变化。"
             )
+        if failed_taps:
+            visual_context += f"\n{self._failed_taps_hint(failed_taps).rstrip()}"
         if workflow.phase == "open_target" and workflow.target == "same_template":
             visual_context += (
                 "\n当前目标是福利中心的“做同款”任务：如果当前截图可见每日任务行右侧的“做同款”"
@@ -587,11 +867,13 @@ class TaskLoop:
             # 坐标缓存，页面改版后仍会由 VLMM 或新语义重新决定。
             name, args = semantic_action
             return Action(name, args, None, False, visual_navigation, context)
+        extra_kwargs = {"failed_taps": failed_taps} if failed_taps else {}
         name, args, call_id = self.model.next_tool(
             observation,
             visual_context,
             forced_tool=None,
             allowed_tools=allowed_visual_tools,
+            **extra_kwargs,
         )
         return Action(
             name,
@@ -713,16 +995,39 @@ class TaskLoop:
             workflow.phase = "open_exchange"
             workflow.substate = {}
             raise _PhaseAdvanced()
+        if workflow.extra_task_idle_steps >= EXTRA_TASK_IDLE_LIMIT:
+            # 连续多步既没发现新任务入口、也没推进任何计数，说明模型在原地
+            # 重做已完成的固定任务。继续巡查只会白耗预算，直接收尾。
+            print(
+                f"新增任务巡查连续 {workflow.extra_task_idle_steps} 步无新增收获，"
+                "判定当前没有可做的新增任务，直接进入兑换阶段"
+            )
+            workflow.extra_tasks_done = True
+            workflow.extra_task_steps = 0
+            workflow.phase = "open_exchange"
+            workflow.substate = {}
+            raise _PhaseAdvanced()
         notes = "\n".join(workflow.extra_task_notes) or "尚无巡查记录"
+        done_summary = "、".join(
+            f"{TASK_LABELS[key]}={workflow.progress.get(key)}/3"
+            for key in TASK_ORDER
+            if workflow.progress.get(key) is not None
+        ) or "无记录"
         extra_context = (
             f"{context}\n{notes}\n"
             "固定每日任务已完成，现在巡查福利页中的新增任务。\n"
+            f"已完成并不要再做的固定任务：{done_summary}。"
+            "这五项即使页面上仍有“去完成”按钮，也已经达到目标次数；"
+            "再点一遍不会产生任何新奖励，只会浪费步数。\n"
             "允许：在元宝应用内完成、无需外部账号/应用、不会对外产生影响的任务"
             "（浏览、观看、试用、签到、互动、问答等）。\n"
             "禁止并跳过：邀请好友、助力、拉新、组队；分享给他人；打开微信/QQ/浏览器"
             "或其它外部 App；下载安装；绑定、授权、支付、充值、实名等外部影响操作。\n"
-            "如果当前不在福利页，先返回福利中心；看到可做任务入口就点击它并按页面完成，"
-            "一次只做一个动作。完成一个任务后回到福利中心继续找下一个。\n"
+            "如果当前不在福利页，先返回福利中心；看到【尚未完成的新任务】入口就点击它"
+            "并按页面完成，一次只做一个动作。完成一个任务后回到福利中心继续找下一个。\n"
+            "判断标准：只要任务名称属于上面已完成的五项，就跳过它，不要点击。"
+            "如果当前截图里找不到任何不属于这五项的任务，立即调用 report_extra_tasks "
+            "并设置 done=true，不要为了凑步数反复刷新或重做已完成任务。\n"
             "没有更多可做任务时调用 report_extra_tasks 并设置 done=true；"
             "如果还要继续做，done=false 并在 remaining_tasks 列出剩余任务。"
             "excluded_tasks 填因邀请/外部影响而跳过的任务。"
@@ -755,6 +1060,8 @@ class TaskLoop:
         """执行本轮动作并记账；返回 True 表示整轮已完成。"""
         workflow = self.workflow
         name, args, call_id = action.name, action.args, action.call_id
+        # 巡查阶段判定“本步是否产生新增收获”的基线：任一任务计数变化即算有收获。
+        progress_before = dict(workflow.progress) if workflow.phase == "extra_tasks" else None
         self.recent_action = {"tool": name, "arguments": args}
         signature = action_signature(name, args)
         # 恢复/接管动作本来就要在同一卡住画面上换手段重试，不能被
@@ -786,11 +1093,28 @@ class TaskLoop:
             }
         )
         self.recent_attempts = self.recent_attempts[-8:]
+        if progress_before is not None:
+            # 巡查阶段：只有任务计数推进、或发现新任务入口才算“有收获”。
+            # 单纯重做已完成任务（发送、等待、领奖、返回）不产生任何计数变化，
+            # 计入无收获步数，连续多步即收尾，避免把预算空转掉。
+            gained = any(
+                (workflow.progress.get(key) or 0) > (progress_before.get(key) or 0)
+                for key in TASK_ORDER
+            )
+            if gained:
+                workflow.extra_task_idle_steps = 0
+            else:
+                workflow.extra_task_idle_steps += 1
         if result.ok:
             self.failures = 0
+            self.visual_replan_failed_taps = []
             workflow.reset_local_failure()
+            if name in {"input_test_prompt", "send_message"}:
+                workflow.clear_input_prerequisite()
         else:
             self.failures += 1
+            self._record_failed_tap(observation.stage, result)
+            workflow.note_input_prerequisite(result.message)
 
         local_navigation_failure = False
         if action.use_local_action and not result.ok:
@@ -812,6 +1136,7 @@ class TaskLoop:
                         f"{result.message[:200]}"
                     )
                     self.visual_replan_attempts = 0
+                    self.visual_replan_failed_taps = []
             else:
                 print("本地步骤未生效，下一轮交给视觉模型重新观察")
                 workflow.note_local_failure(result.message)
@@ -841,6 +1166,7 @@ class TaskLoop:
         if action.visual_navigation and result.ok:
             self.visual_replan_attempts = 0
             self.visual_replan_reason = ""
+            self.visual_replan_failed_taps = []
             if name == "swipe" and workflow.phase == "open_target":
                 self.last_scroll_catalog_signature = catalog_signature
                 self.last_visual_action = "swipe"
@@ -850,6 +1176,8 @@ class TaskLoop:
                 self.last_visual_action = None
         if workflow.finished:
             return True
+        # 计数零增长达到阈值时立即中止：继续重试只会耗尽步数并掩盖真实原因。
+        self._check_zero_growth(step, observation)
         workflow.sync_takeover()
         if not result.ok:
             if (getattr(workflow, "takeover", False) is True
@@ -878,6 +1206,7 @@ class TaskLoop:
                         f"{result.message[:200]}"
                     )
                     self.visual_replan_attempts = 0
+                    self.visual_replan_failed_taps = []
                     self.failures = 0
                     return False
                 print(

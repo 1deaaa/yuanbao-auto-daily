@@ -274,9 +274,42 @@ class ExecutorExchangeMixin:
                 return False
             close_pixel = png_pixel(observation.image, x, close_y)
             if close_pixel is not None and all(channel >= 240 for channel in close_pixel[:3]):
-                self._tap_point(x, close_y)
-                time.sleep(1)
-                return True
+                # 浅色主题背景本来是亮白，深色主题模板卡片图里也可能局部出现亮白横幅；
+                # 必须同时满足左右两侧被遮罩压暗，且中心弹窗区域存在亮绿色奖励按钮或
+                # 大面积纯白弹窗主体，避免把正常任务页/模板卡片误判为奖励弹窗。
+                left_edge = png_pixel(observation.image, min(16, max(0, x - 1)), close_y)
+                right_edge = png_pixel(
+                    observation.image,
+                    max(self.width - 17, min(self.width - 1, x + 1)),
+                    close_y,
+                )
+                backdrop_dimmed = (
+                    left_edge is not None and any(channel < 180 for channel in left_edge[:3])
+                ) and (
+                    right_edge is not None and any(channel < 180 for channel in right_edge[:3])
+                )
+                if backdrop_dimmed:
+                    reward_button_pixel = png_pixel(
+                        observation.image,
+                        x,
+                        round(self.height * WELFARE_REWARD_BUTTON_Y_RATIO),
+                    )
+                    modal_y = round(self.height * 0.50)
+                    modal_white_band = all(
+                        pixel is not None and all(channel >= 240 for channel in pixel[:3])
+                        for pixel in (
+                            png_pixel(observation.image, max(0, x - 160), modal_y),
+                            png_pixel(observation.image, x, modal_y),
+                            png_pixel(observation.image, min(self.width - 1, x + 160), modal_y),
+                        )
+                    )
+                    if (
+                        self._is_bright_green_reward_pixel(reward_button_pixel)
+                        or modal_white_band
+                    ):
+                        self._tap_point(x, close_y)
+                        time.sleep(1)
+                        return True
         button = find_node(observation.nodes, "button", exact=True)
         if reward_amount and button is not None:
             self._tap_node(button)
@@ -290,18 +323,25 @@ class ExecutorExchangeMixin:
             if self._pixel_inside_large_card(observation, x, y):
                 return False
             pixel = png_pixel(observation.image, x, y)
-            if (
-                pixel is not None
-                and pixel[1] >= 160
-                and pixel[1] >= pixel[0] * 2
-                and pixel[1] >= pixel[2] * 1.25
-            ):
+            if self._is_bright_green_reward_pixel(pixel):
                 # 福利页“恭喜获得”遮罩的绿色按钮会打开通知设置；奖励已经
                 # 发放，统一点击底部 X 收起遮罩，避免跳出业务页。
                 self._tap_point(x, round(self.height * 0.71))
                 time.sleep(1)
                 return True
         return False
+
+    @staticmethod
+    def _is_bright_green_reward_pixel(
+        pixel: tuple[int, ...] | None,
+    ) -> bool:
+        """判断像素是否匹配奖励弹窗中心亮绿色按钮特征。"""
+        return (
+            pixel is not None
+            and pixel[1] >= 160
+            and pixel[1] >= pixel[0] * 2
+            and pixel[1] >= pixel[2] * 1.25
+        )
 
 
     def _find_card_and_button(

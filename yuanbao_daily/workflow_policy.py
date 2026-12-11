@@ -13,6 +13,7 @@ from __future__ import annotations
 from .constants import (
     DAILY_ABILITY_EXPERIENCE_TOOLS,
     DAILY_ABILITY_TOOLS,
+    IMAGE_TASKS,
     TASK_STEPS,
     VISUAL_NAVIGATION_TOOLS,
 )
@@ -79,7 +80,9 @@ PHASE_ALLOWED_TOOLS: dict[str, frozenset[str]] = {
         }
     )
     | NAVIGATION_TOOLS,
-    "claim": frozenset({"claim_reward"}) | NAVIGATION_TOOLS,
+    # 生成尚未结束时，claim 阶段先允许本地等待；等待不是业务动作，不会
+    # 放宽领取条件，但能避免把 wait_5s 交给视觉模型重复决策。
+    "claim": frozenset({"claim_reward", "wait_5s"}) | NAVIGATION_TOOLS,
     "return": frozenset({"return_to_welfare"}) | NAVIGATION_TOOLS,
     "open_exchange": frozenset({"open_exchange", "report_exchange"})
     | NAVIGATION_TOOLS,
@@ -191,6 +194,7 @@ def local_step_applicable(
     observation: Observation,
     executor: object,
     substate: dict[str, bool],
+    target: str | None = None,
 ) -> bool:
     """判断本地确定性动作是否仍适用于当前页面。
 
@@ -207,16 +211,25 @@ def local_step_applicable(
         find_input = getattr(executor, "_find_input", None)
         return not callable(find_input) or find_input(observation) is not None
     if name == "send_message":
-        if stage not in {"chat", "writing"}:
-            return False
         find_input = getattr(executor, "_find_input", None)
         find_send = getattr(executor, "_find_send", None)
-        return bool(
-            (callable(find_input) and find_input(observation) is not None)
-            or (callable(find_send) and find_send(observation) is not None)
-        )
+        has_send = callable(find_send) and find_send(observation) is not None
+        if stage in {"chat", "writing"}:
+            return bool(
+                (callable(find_input) and find_input(observation) is not None)
+                or has_send
+            )
+        if target in IMAGE_TASKS and stage == "image":
+            # P 图把图片挂到会话后就是“只发图片”，没有文字输入。
+            # 只要当前层级存在发送控件就由本地执行，避免交给模型做同样的点击。
+            return has_send
+        if target == "same_template" and stage == "app":
+            # 模板详情页直接提交模板自带内容；空输入是正常状态。
+            return has_send
+        return False
     if name == "select_local_image":
-        return stage in {"chat", "image", "picker", "photo_preview", "app"}
+        # 拍题页本身就允许从相机预览切相册，选图动作在该阶段仍然适用。
+        return stage in {"chat", "image", "picker", "photo_preview", "app", "photo_question"}
     if name == "confirm_image":
         return stage in {"photo_question", "photo_preview", "picker", "chat", "app"}
     if name == "redeem_qq_card":

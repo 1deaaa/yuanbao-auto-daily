@@ -1,4 +1,5 @@
 import ast
+import copy
 import json
 import os
 import tempfile
@@ -974,8 +975,12 @@ class 元宝任务测试(unittest.TestCase):
 
     def test_WebView无障碍树未空闲时退回截图观测(self):
         executor = task.ToolExecutor.__new__(task.ToolExecutor)
+        # 降级观测会把任务目录滚到末尾以露出"做同款"，需要屏幕尺寸与 input。
+        executor.width = 1080
+        executor.height = 1600
         executor.device = SimpleNamespace(
             screenshot=lambda: b"png",
+            input=Mock(),
             activity=lambda: "com.tencent.hunyuan.app.chat/com.tencent.yuanbao.mp.components.websdk.ext.ui.WebBrowserActivity",
             ui_dump=Mock(side_effect=task.AgentError("Android 无障碍树不可用")),
         )
@@ -984,8 +989,11 @@ class 元宝任务测试(unittest.TestCase):
         self.assertEqual(observation.stage, "welfare")
         self.assertEqual(observation.nodes, ())
         self.assertTrue(observation.activity.endswith("WebBrowserActivity"))
-        executor.device.ui_dump.assert_called_once_with(attempts=1, timeout=6)
-        output.assert_called_once()
+        # 福利页给足重试预算：退化成纯截图会改变图片 hash、触发换页并打断
+        # 提示词前缀缓存，整轮请求按全价重算。外层 probe 负责重新观测，
+        # 内层 ui_dump 只做单次 dump，避免两层同时重试造成 90s/观测。
+        executor.device.ui_dump.assert_called_with(attempts=1, timeout=8)
+        output.assert_called()
 
     def test_福利WebView首轮无文本时延迟重读任务目录(self):
         empty_tree = '<hierarchy><node text="" enabled="true" bounds="[0,0][900,1490]" /></hierarchy>'
@@ -1016,8 +1024,8 @@ class 元宝任务测试(unittest.TestCase):
         self.assertEqual(task.parse_local_welfare_progress(observation)["available_tasks"], ["writing"])
         executor.device.ui_dump.assert_has_calls(
             [
-                unittest.mock.call(attempts=1, timeout=6),
-                unittest.mock.call(attempts=1, timeout=6),
+                unittest.mock.call(attempts=1, timeout=8),
+                unittest.mock.call(attempts=1, timeout=8),
             ]
         )
         executor.normalize_welfare_scroll.assert_called_once()
@@ -1115,7 +1123,52 @@ class 元宝任务测试(unittest.TestCase):
         self.assertEqual(workflow.target, "question")
         self.assertEqual(workflow.phase, "open_target")
 
-    def test_强制模式滚动后视觉目录缺少做同款时确认未提供(self):
+    def test_做同款连续三次缺席才判定未提供(self):
+        """连续多次读到其它固定任务、始终没读到做同款，才允许收敛。"""
+        with tempfile.TemporaryDirectory() as directory:
+            config = replace(
+                self.配置(),
+                force_all_daily_tasks=True,
+                state_path=Path(directory) / "state.json",
+            )
+            workflow = task.Workflow(config, 假执行器())
+            workflow.daily_ability_done = True
+            workflow.task_targets["question"] = 3
+            page = self.完整福利页观测(做同款计数=None)
+            absent = {
+                "available_tasks": ["question", *task.NEW_WELFARE_DAILY_TASKS],
+                "question": 3,
+                "writing": 3,
+                "image": 3,
+                "photo_question": 3,
+                "same_template": 0,
+            }
+            present = dict(absent)
+            present["available_tasks"] = ["question", *task.NEW_WELFARE_DAILY_TASKS, "same_template"]
+
+            for _ in range(2):
+                workflow.phase = "report"
+                workflow._parse_report(dict(absent), page)
+                self.assertNotIn("same_template", workflow.confirmed_unavailable_tasks)
+            # 中途出现一次正确报告，计数清零：说明“看不到”只是抖动。
+            workflow.phase = "report"
+            workflow._parse_report(dict(present), page)
+            self.assertEqual(workflow.same_template_absent_reports, 0)
+            for _ in range(2):
+                workflow.phase = "report"
+                workflow._parse_report(dict(absent), page)
+                self.assertNotIn("same_template", workflow.confirmed_unavailable_tasks)
+            workflow.phase = "report"
+            workflow._parse_report(dict(absent), page)
+            self.assertIn("same_template", workflow.confirmed_unavailable_tasks)
+            self.assertIn("same_template", workflow.skipped_tasks)
+
+    def test_视觉目录缺少做同款时不能据此判定今日未提供(self):
+        """模型单次报告没列出做同款，只是“这一屏没看到”，不能当成页面缺席。
+
+        福利页任务行会随滚动进出视口。曾经把一次漏报写成当日缺席并持久化，
+        导致整项 3 次任务一次都没跑（2026-12-06 实测）。
+        """
         executor = 假执行器()
         executor._welfare_task_catalog_scrolled = True
         workflow = task.Workflow(
@@ -1144,9 +1197,9 @@ class 元宝任务测试(unittest.TestCase):
         )
 
         self.assertTrue(result.ok)
-        self.assertIn("same_template", workflow.confirmed_unavailable_tasks)
-        self.assertIn("same_template", workflow.skipped_tasks)
-        self.assertEqual(workflow.phase, "open_exchange")
+        self.assertNotIn("same_template", workflow.confirmed_unavailable_tasks)
+        self.assertNotIn("same_template", workflow.skipped_tasks)
+        self.assertEqual(workflow.target, "same_template")
 
     def test_滚动到每日任务时保留首屏做同款进度(self):
         executor = task.ToolExecutor.__new__(task.ToolExecutor)
@@ -3079,8 +3132,13 @@ class 元宝任务测试(unittest.TestCase):
         self.assertEqual(workflow.skipped_tasks, {"same_template"})
         self.assertEqual(workflow.phase, "open_exchange")
 
-    def test_强制模式完整目录缺少做同款进度时确认今日未提供(self):
-        """只有完整目录确认缺少做同款时才允许按页面证据跳过。"""
+    def test_完整目录缺少做同款进度时也不得跳过(self):
+        """进度文案读不出来 ≠ 页面没有这项任务；强制模式必须继续尝试。
+
+        2026-12-06 线上事故：视觉模型某一次报告没列做同款，就被写成当日缺席并
+        持久化，整项 3 次任务一次都没跑。这里锁住两点：目录里缺进度不作证据，
+        强制模式下也不允许凭目录缺行跳过。
+        """
         with tempfile.TemporaryDirectory() as directory:
             config = replace(
                 self.配置(),
@@ -3104,9 +3162,33 @@ class 元宝任务测试(unittest.TestCase):
                 page_without_same_template,
             )
             self.assertTrue(result.ok)
-            self.assertIn("same_template", workflow.confirmed_unavailable_tasks)
-            self.assertIn("same_template", workflow.skipped_tasks)
-            self.assertEqual(workflow.phase, "open_exchange")
+            self.assertNotIn("same_template", workflow.confirmed_unavailable_tasks)
+            self.assertNotIn("same_template", workflow.skipped_tasks)
+            workflow.phase = "open_target"
+            workflow.target = "same_template"
+            self.assertFalse(workflow.skip_unavailable_target(page_without_same_template))
+            self.assertNotIn("same_template", workflow.skipped_tasks)
+
+    def test_强制模式在双倍稳定滚动后允许收敛(self):
+        """强制模式只是“多试几次”，页面确实没有时必须能收敛，不能无限滑动。"""
+        from yuanbao_daily.constants import STABLE_MISSING_TASK_SCROLLS
+
+        workflow = task.Workflow(
+            replace(self.配置(), force_all_daily_tasks=True), 假执行器()
+        )
+        workflow.phase = "open_target"
+        workflow.target = "same_template"
+        page = self.完整福利页观测(做同款计数=None)
+        self.assertFalse(
+            workflow.can_conclude_target_unavailable(
+                page, stable_scrolls=STABLE_MISSING_TASK_SCROLLS
+            )
+        )
+        self.assertTrue(
+            workflow.can_conclude_target_unavailable(
+                page, stable_scrolls=STABLE_MISSING_TASK_SCROLLS * 2
+            )
+        )
 
     def test_强制模式不能仅因页面入口失败就跳过任务(self):
         workflow = task.Workflow(
@@ -7422,6 +7504,141 @@ class 元宝任务测试(unittest.TestCase):
         workflow.phase = "report"
         self.assertEqual(workflow.expected_tool(observation), "report_tasks")
 
+    def test_生成中优先本地等待再领取(self):
+        executor = 假执行器()
+        executor.pending_generation = True
+        workflow = task.Workflow(self.配置(), executor)
+        observation = task.Observation(b"", "", "", (), "", "chat")
+
+        workflow.phase = "claim"
+        workflow.target = "same_template"
+        self.assertEqual(workflow.expected_tool(observation), "wait_5s")
+        self.assertTrue(workflow.dispatch("wait_5s", {}, observation).ok)
+
+        workflow.phase = "perform"
+        workflow.substate = {"template_clicked": True, "sent": True}
+        self.assertEqual(workflow.expected_tool(observation), "wait_5s")
+
+    def test_图片和模板页允许本地发送与拍题选图(self):
+        class 有发送控件执行器(假执行器):
+            def _find_send(self, observation):
+                return task.Node(
+                    "发送", "", "", "android.widget.Button", True, True,
+                    task.Bounds(900, 1400, 1000, 1500),
+                )
+
+        executor = 有发送控件执行器()
+        workflow = task.Workflow(self.配置(), executor)
+
+        workflow.phase = "perform"
+        workflow.target = "image"
+        workflow.substate = {"image": True}
+        self.assertTrue(
+            workflow.deterministic_step_applicable(
+                "send_message",
+                task.Observation(b"", "", "", (), "", "image"),
+            )
+        )
+        self.assertFalse(
+            workflow.deterministic_step_applicable(
+                "send_message",
+                task.Observation(b"", "", "", (), "", "picker"),
+            )
+        )
+
+        workflow.target = "same_template"
+        workflow.substate = {"template_clicked": True}
+        self.assertTrue(
+            workflow.deterministic_step_applicable(
+                "send_message",
+                task.Observation(b"", "", "", (), "", "app"),
+            )
+        )
+
+        workflow.target = "photo_question"
+        workflow.substate = {}
+        self.assertTrue(
+            workflow.deterministic_step_applicable(
+                "select_local_image",
+                task.Observation(b"", "", "", (), "", "photo_question"),
+            )
+        )
+
+        # 没有语义发送控件时不能盲点屏幕右下角，仍交给视觉模型判断。
+        no_send_workflow = task.Workflow(self.配置(), 假执行器())
+        no_send_workflow.phase = "perform"
+        no_send_workflow.target = "same_template"
+        no_send_workflow.substate = {"template_clicked": True}
+        self.assertFalse(
+            no_send_workflow.deterministic_step_applicable(
+                "send_message",
+                task.Observation(b"", "", "", (), "", "app"),
+            )
+        )
+
+    def test_图片发送前先本地确认(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "perform"
+        workflow.target = "image"
+        workflow.substate = {"image": True}
+        model = Mock()
+        loop = task.TaskLoop(self.配置(), executor, workflow, model)
+        observation = task.Observation(b"", "", "", (), "", "picker")
+
+        action = loop._select_action(observation, 1)
+
+        self.assertEqual(action.name, "confirm_image")
+        self.assertIsNone(action.call_id)
+        self.assertEqual(
+            workflow.local_precondition_action("send_message", observation),
+            ("confirm_image", {}),
+        )
+        model.next_tool.assert_not_called()
+
+    def test_空输入发送失败后本地补填再发送(self):
+        executor = 假执行器()
+        workflow = task.Workflow(self.配置(), executor)
+        workflow.phase = "perform"
+        workflow.target = "image"
+        workflow.substate = {"image": True}
+        model = Mock()
+        loop = task.TaskLoop(self.配置(), executor, workflow, model)
+        observation = task.Observation(b"", "", "", (), "", "chat")
+        workflow.dispatch = Mock(
+            return_value=task.ToolResult(
+                False, "输入框为空，必须先调用 input_test_prompt"
+            )
+        )
+
+        with patch("time.sleep"):
+            loop._apply_result(
+                1,
+                observation,
+                "state-1",
+                (),
+                task.Action("send_message", {}, None, False, False, ""),
+            )
+            action = loop._select_action(observation, 2)
+
+        self.assertTrue(workflow.substate["input_prerequisite"])
+        self.assertEqual(action.name, "input_test_prompt")
+        self.assertIsNone(action.call_id)
+        model.next_tool.assert_not_called()
+
+        workflow.dispatch = Mock(
+            return_value=task.ToolResult(True, "已在当前输入框中准确填入固定测试文本")
+        )
+        with patch("time.sleep"):
+            loop._apply_result(
+                2,
+                observation,
+                "state-2",
+                (),
+                task.Action("input_test_prompt", {}, None, False, False, ""),
+            )
+        self.assertNotIn("input_prerequisite", workflow.substate)
+
     def test_能力核验不在福利页时先返回福利中心(self):
         workflow = task.Workflow(self.配置(), 假执行器())
         workflow.phase = "verify_daily_ability"
@@ -8618,7 +8835,9 @@ class 元宝任务测试(unittest.TestCase):
                 self.calls = []
 
             def __call__(self, **kwargs):
-                self.calls.append(kwargs)
+                # 深拷贝：请求列表与内部 transcript 共享消息字典，后续淘汰会
+                # 就地改写旧截图；不拷贝就测不到“当时实际发出去的内容”。
+                self.calls.append(copy.deepcopy(kwargs))
                 call = SimpleNamespace(
                     id=f"call-{len(self.calls)}",
                     function=SimpleNamespace(name="wait_5s", arguments="{}"),
@@ -8655,18 +8874,17 @@ class 元宝任务测试(unittest.TestCase):
         first, second, third = [item["messages"] for item in recorder.calls]
         self.assertEqual([item["role"] for item in first], ["system", "user"])
         self.assertEqual(
-            [item["role"] for item in second], ["system", "user", "user"]
+            [item["role"] for item in second],
+            ["system", "user", "assistant", "user", "user"],
         )
         self.assertEqual(
             [item["role"] for item in third],
-            ["system", "user", "user", "user"],
+            ["system", "user", "assistant", "user", "user", "assistant", "user", "user"],
         )
-        archive = second[1]["content"]
-        self.assertIn("历史页面 1 摘要", archive)
-        self.assertIn("截图已省略", archive)
-        self.assertIn("result-a", archive)
-        self.assertNotIn("ui-a", archive)
-        self.assertIn("ui-b", second[2]["content"][0]["text"])
+        # 旧页文字与截图都原样保留，只做追加，不改写任何已有消息。
+        self.assertIn("result-a", json.dumps(second, ensure_ascii=False))
+        self.assertIn("ui-a", json.dumps(second, ensure_ascii=False))
+        self.assertIn("ui-b", second[-1]["content"][0]["text"])
 
         def image_count(messages):
             return sum(
@@ -8677,9 +8895,11 @@ class 元宝任务测试(unittest.TestCase):
                 if block.get("type") == "image_url"
             )
 
+        # 历史截图必须留在前缀里：命中缓存后每多一张只多 1105×0.1 token，
+        # 而删掉它要在中间改写消息，等于把整段前缀按全价重算。
         self.assertEqual(image_count(first), 1)
-        self.assertEqual(image_count(second), 1)
-        self.assertEqual(image_count(third), 1)
+        self.assertEqual(image_count(second), 2)
+        self.assertEqual(image_count(third), 3)
 
         def common_prefix(left, right):
             count = 0
@@ -8690,8 +8910,9 @@ class 元宝任务测试(unittest.TestCase):
                 count += 1
             return count
 
-        self.assertEqual(common_prefix(first, second), 1)
-        self.assertEqual(common_prefix(second, third), 2)
+        # 纯追加：上一轮请求的每一条都完整出现在下一轮的前缀里。
+        self.assertEqual(common_prefix(first, second), len(first))
+        self.assertEqual(common_prefix(second, third), len(second))
 
     def test_无动作页面不进入历史归档(self):
         class 请求记录器:
@@ -8727,10 +8948,15 @@ class 元宝任务测试(unittest.TestCase):
         model.next_tool(first, "phase=loading")
         model.next_tool(second, "phase=welfare")
 
+        # 追加式 transcript 不再产生 history 摘要；旧页内容留在序列里当前缀。
         self.assertEqual(model.history, [])
         self.assertEqual(
             [item["role"] for item in recorder.calls[1]["messages"]],
-            ["system", "user"],
+            ["system", "user", "user"],
+        )
+        self.assertEqual(
+            recorder.calls[1]["messages"][: len(recorder.calls[0]["messages"])],
+            recorder.calls[0]["messages"],
         )
 
     def test_跨阶段请求保持完整工具表和稳定历史前缀(self):
@@ -8807,10 +9033,9 @@ class 元宝任务测试(unittest.TestCase):
                 and previous[common] == current[common]
             ):
                 common += 1
-            # 上一轮请求除最后一条当前观测外，系统提示和已归档页面都应
-            # 完整出现在下一轮请求的前缀里。
-            expected_common = len(previous) - 1
-            self.assertEqual(common, expected_common)
+            # 追加式 transcript：上一轮请求的全部消息（含截图）都应完整出现在
+            # 下一轮请求的前缀里，没有任何内容被改写或插到中间。
+            self.assertEqual(common, len(previous))
 
     def test_阶段错误后可强制唯一工具(self):
         class 请求记录器:

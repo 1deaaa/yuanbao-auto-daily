@@ -86,10 +86,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "写作、拍题、P图和做同款五项都要尝试；available_tasks 只填写当前截图明确可见、"
                 "且有每日进度的任务。某项暂时未显示或无障碍树缺少节点时，不得直接标记完成；"
                 "程序完成有界滚动后若截图明确没有该任务，才由编排器确认页面未提供。"
-                "没有每日进度的邀请新用户不属于任务。只有在编排器已滚动到每日任务区域后，"
-                "才能按当前截图报告进度。趣问元宝目标次数以页面显示的分母为准，按实际数字报告，"
-                "不要套用固定次数；如果当前截图明确显示趣问元宝分母，另外填写 question_target，"
-                "不得使用旧历史分母。"
+                "不能仅凭一次缺失就跳过。没有每日进度的邀请新用户不属于任务。"
+                "只有在编排器已滚动到每日任务区域后，才能按当前截图报告进度。"
+                "每项任务的目标次数均以页面实际分母为准：例如某项写着 (0/1) 或 (1/1) 时，"
+                "需将分母 1 填入对应 *_target 字段（如 question_target、writing_target、image_target、"
+                "photo_question_target、same_template_target）；若“趣问元宝得积分”旁直接显示“已领取”"
+                "（无 x/N），则填入 question=1、question_target=1；若“做同款”写着“已完成”（无 x/3），"
+                "则填入 same_template=1、same_template_target=1。"
             ),
             "parameters": {
                 "type": "object",
@@ -114,9 +117,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "minimum": 0,
                         "maximum": TASK_TARGET_COUNTS["writing"],
                     },
+                    "writing_target": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": TASK_TARGET_COUNTS["writing"],
+                    },
                     "image": {
                         "type": "integer",
                         "minimum": 0,
+                        "maximum": TASK_TARGET_COUNTS["image"],
+                    },
+                    "image_target": {
+                        "type": "integer",
+                        "minimum": 1,
                         "maximum": TASK_TARGET_COUNTS["image"],
                     },
                     "photo_question": {
@@ -124,9 +137,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "minimum": 0,
                         "maximum": TASK_TARGET_COUNTS["photo_question"],
                     },
+                    "photo_question_target": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": TASK_TARGET_COUNTS["photo_question"],
+                    },
                     "same_template": {
                         "type": "integer",
                         "minimum": 0,
+                        "maximum": TASK_TARGET_COUNTS["same_template"],
+                    },
+                    "same_template_target": {
+                        "type": "integer",
+                        "minimum": 1,
                         "maximum": TASK_TARGET_COUNTS["same_template"],
                     },
                 },

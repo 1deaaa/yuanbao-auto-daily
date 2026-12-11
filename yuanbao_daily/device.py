@@ -84,6 +84,36 @@ class Device:
         if state != "device":
             raise AgentError(f"ADB 设备状态不是 device：{state or '空'}")
 
+    def refresh_serial(self) -> bool:
+        """容器重启换 IP 后重新发现地址并连接；成功返回 True。
+
+        Waydroid 的容器 IP 不是固定的（192.168.240.x / 192.168.242.x 都见过），
+        旧 serial 会直接 not found。这里以 waydroid status 为准更新 serial。
+        """
+        try:
+            status = subprocess.run(
+                ["waydroid", "status"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        match = re.search(r"IP address:\s*(\d+\.\d+\.\d+\.\d+)", status)
+        if not match:
+            # session 已经 STOPPED 时不会给出 IP，说明容器没了，重连无意义。
+            return False
+        serial = f"{match.group(1)}:5555"
+        if serial != self.serial:
+            print(f"设备地址已变化：{self.serial} → {serial}")
+            self.serial = serial
+        try:
+            self.connect()
+        except AgentError:
+            return False
+        return True
+
     def wait_ready(
         self, timeout: float = WAYDROID_READY_TIMEOUT, poll_interval: float = WAYDROID_POLL_INTERVAL
     ) -> None:
@@ -209,53 +239,60 @@ class Device:
         *,
         attempts: int = UI_DUMP_ATTEMPTS,
         timeout: float = UI_DUMP_TIMEOUT,
+        allow_uncompressed_fallback: bool = False,
     ) -> str:
         remote = "/sdcard/auto_daily_ui.xml"
         last_detail = "未知错误"
         attempts = max(1, int(attempts))
         timeout = max(1.0, float(timeout))
-        for attempt in range(1, attempts + 1):
-            try:
-                # 先删除旧文件，避免 uiautomator 返回空根节点时误读上一轮层级。
-                self.adb("shell", "rm", "-f", remote, timeout=5)
-                dump_output = self.adb(
-                    "shell",
-                    "uiautomator",
-                    "dump",
-                    *UI_DUMP_OPTIONS,
-                    remote,
-                    timeout=timeout,
-                ).decode("utf-8", errors="replace").strip()
-                if "error:" in dump_output.lower() or "null root" in dump_output.lower():
-                    last_detail = dump_output[:180] or "空根节点"
-                else:
-                    xml = ""
-                    read_error: AgentError | None = None
-                    # uiautomator 偶尔先返回“已写入”再真正创建文件，短暂重读即可恢复。
-                    for read_attempt in range(UI_DUMP_READ_ATTEMPTS):
+        # 压缩树会把 WebView 的部分文本节点整体丢掉；确认压缩树拿不到任何文本时，
+        # 才允许用非压缩树再试一轮，避免把“树被压缩掉”误判成“页面没有内容”。
+        option_sets: tuple[tuple[str, ...], ...] = (UI_DUMP_OPTIONS,)
+        if allow_uncompressed_fallback:
+            option_sets = (UI_DUMP_OPTIONS, ())
+        for options in option_sets:
+            for attempt in range(1, attempts + 1):
+                try:
+                    # 先删除旧文件，避免 uiautomator 返回空根节点时误读上一轮层级。
+                    self.adb("shell", "rm", "-f", remote, timeout=5)
+                    dump_output = self.adb(
+                        "shell",
+                        "uiautomator",
+                        "dump",
+                        *options,
+                        remote,
+                        timeout=timeout,
+                    ).decode("utf-8", errors="replace").strip()
+                    if "error:" in dump_output.lower() or "null root" in dump_output.lower():
+                        last_detail = dump_output[:180] or "空根节点"
+                    else:
+                        xml = ""
+                        read_error: AgentError | None = None
+                        # uiautomator 偶尔先返回“已写入”再真正创建文件，短暂重读即可恢复。
+                        for read_attempt in range(UI_DUMP_READ_ATTEMPTS):
+                            try:
+                                xml = self.adb("shell", "cat", remote, timeout=10).decode(
+                                    "utf-8", errors="replace"
+                                )
+                                read_error = None
+                                break
+                            except AgentError as exc:
+                                read_error = exc
+                                if read_attempt + 1 < UI_DUMP_READ_ATTEMPTS:
+                                    time.sleep(UI_DUMP_READ_DELAY)
+                        if read_error is not None:
+                            raise read_error
                         try:
-                            xml = self.adb("shell", "cat", remote, timeout=10).decode(
-                                "utf-8", errors="replace"
-                            )
-                            read_error = None
-                            break
-                        except AgentError as exc:
-                            read_error = exc
-                            if read_attempt + 1 < UI_DUMP_READ_ATTEMPTS:
-                                time.sleep(UI_DUMP_READ_DELAY)
-                    if read_error is not None:
-                        raise read_error
-                    try:
-                        root = ET.fromstring(xml)
-                    except ET.ParseError:
-                        root = None
-                    if root is not None and root.tag == "hierarchy":
-                        return xml
-                    last_detail = "返回内容不是有效 hierarchy"
-            except AgentError as exc:
-                last_detail = str(exc)[:180]
-            if attempt < UI_DUMP_ATTEMPTS:
-                time.sleep(UI_DUMP_RETRY_DELAY)
+                            root = ET.fromstring(xml)
+                        except ET.ParseError:
+                            root = None
+                        if root is not None and root.tag == "hierarchy":
+                            return xml
+                        last_detail = "返回内容不是有效 hierarchy"
+                except AgentError as exc:
+                    last_detail = str(exc)[:180]
+                if attempt < attempts:
+                    time.sleep(UI_DUMP_RETRY_DELAY)
         raise AgentError(f"Android 无障碍树不可用（已重试 {attempts} 次）：{last_detail}")
 
     @staticmethod

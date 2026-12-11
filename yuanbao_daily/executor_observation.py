@@ -67,35 +67,41 @@ class ExecutorObservationMixin:
         # 该提示不是业务状态，若不关闭会遮住底部导航并阻断固定的首步导航。
         for _ in range(2):
             # WebView 页面持续重绘时，uiautomator 可能一直等不到 idle state。
-            # 福利页探针给足完成一次压缩树 dump 的时间；仍失败时保留截图回退，
-            # 不能把页面渲染竞态误判成 ADB 故障。
-            activity = self.device.activity()
+            # 福利页给足重试预算：退化成纯截图会改变图片 hash、触发换页并打断
+            # 提示词前缀缓存，整轮请求按全价重算，代价远高于多等几秒。
+            try:
+                activity = self.device.activity()
+            except AgentError:
+                # activity 只是辅助信号（用来判断是否 WebView）。一次 shell 抖动
+                # 不该终结整轮：沿用上一次已知值，让截图观测继续。
+                activity = getattr(self, "_last_activity", "") or ""
+            self._last_activity = activity
             webview = any(
                 marker in activity.lower() for marker in WELFARE_ACTIVITY_MARKERS
             )
             ui_xml = ""
             nodes: tuple[Node, ...] = ()
+            ui_dump_error: AgentError | None = None
+            # 外层 probe 负责“重新观测”，内层 ui_dump 只做单次 dump。
+            # 两者不能同时按 ATTEMPTS 重试：3×3×10s = 90s/观测会把整轮拖死。
             probe_count = (
-                2
+                WEBVIEW_UI_DUMP_ATTEMPTS
                 if webview and getattr(self, "_welfare_context", False)
                 else 1
             )
             for probe in range(probe_count):
                 try:
                     ui_xml = self.device.ui_dump(
-                        attempts=WEBVIEW_UI_DUMP_ATTEMPTS if webview else UI_DUMP_ATTEMPTS,
+                        attempts=1 if webview else UI_DUMP_ATTEMPTS,
                         timeout=WEBVIEW_UI_DUMP_TIMEOUT if webview else UI_DUMP_TIMEOUT,
                     )
-                except AgentError:
-                    if not webview:
-                        raise
-                    if probe + 1 < probe_count:
+                except AgentError as exc:
+                    ui_dump_error = exc
+                    if probe + 1 < probe_count and "超时" not in str(exc):
                         print("福利 WebView 无障碍树暂不可用，等待后重试")
                         time.sleep(WEBVIEW_UI_DUMP_RETRY_DELAY)
                         continue
-                    print("福利 WebView 无障碍树未及时空闲，使用截图观测")
-                    image = self.device.screenshot()
-                    return Observation(image, "", "", (), activity, "welfare")
+                    break
                 nodes = tuple(parse_nodes(ui_xml))
                 if not (
                     webview
@@ -103,6 +109,7 @@ class ExecutorObservationMixin:
                     and not any(node.text.strip() for node in nodes)
                 ):
                     break
+                # 空树可能只是任务列表滚动位置偏了；先标准化滚动位置再重试。
                 self.normalize_welfare_scroll()
                 if probe + 1 < probe_count:
                     print("福利 WebView 空层级，等待任务目录渲染后重试")
@@ -111,6 +118,39 @@ class ExecutorObservationMixin:
                 image = self.device.screenshot()
                 self._welfare_context = True
                 return Observation(image, ui_xml, "", (), activity, "welfare")
+            if ui_dump_error is not None and not nodes:
+                # 树彻底不可用（含非福利页的 ADB 抖动）：观测是加速器，不是依赖。
+                # 截图本身承载了全部决策信息，必须降级继续，绝不能用 3 次 dump
+                # 失败把整轮判死（2026-12-07 00:58 就是死在这里）。
+                print(
+                    f"无障碍树不可用（{str(ui_dump_error)[:80]}），改为纯截图观测"
+                )
+                image = self.device.screenshot()
+                if webview or getattr(self, "_welfare_context", False):
+                    self._welfare_context = True
+                    # 树读不到时，"做同款"行通常在任务目录末尾、不在当前视口，
+                    # 视觉模型就会把整项读成"今日未提供"（2026-12-07 连续 8 次
+                    # 误判缺席的根因就是这个）。先滚到目录末再截图，每轮一次。
+                    if (
+                        not getattr(self, "_same_template_reveal_done", False)
+                        and "same_template"
+                        not in getattr(self, "_welfare_supplemental_task_progress", {})
+                    ):
+                        self._same_template_reveal_done = True
+                        self.device.input(
+                            "swipe",
+                            str(self.width // 2),
+                            str(round(self.height * WELFARE_TASK_LIST_SCROLL_START_RATIO)),
+                            str(self.width // 2),
+                            str(round(self.height * WELFARE_TASK_LIST_SCROLL_END_RATIO)),
+                            "500",
+                        )
+                        time.sleep(1)
+                        image = self.device.screenshot()
+                    return Observation(image, "", "", (), activity, "welfare")
+                return Observation(
+                    image, "", "", (), activity, detect_stage((), activity)
+                )
             if self._dismiss_android_warning(nodes):
                 continue
             if self._dismiss_upgrade_prompt(nodes):
@@ -538,10 +578,14 @@ class ExecutorObservationMixin:
         visible_text = " ".join(
             node.searchable for node in observation.nodes if node.bounds.area > 0
         )
+        switch_keyboard = (
+            observation.stage == "chat"
+            and find_node(observation.nodes, "切换键盘", clickable_only=False) is not None
+        )
         return {
             "activity": observation.activity,
             "stage": observation.stage,
-            "input": self._find_input(observation) is not None,
+            "input": self._find_input(observation) is not None or switch_keyboard,
             "send": self._find_send(observation) is not None,
             "image": any(
                 marker in visible_text

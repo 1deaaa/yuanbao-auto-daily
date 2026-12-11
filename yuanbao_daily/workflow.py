@@ -67,6 +67,8 @@ class Workflow(
     daily_ability_experience_steps: int = 0
     task_targets: dict[str, int] = field(default_factory=dict)
     progress: dict[str, int | None] = field(default_factory=lambda: {key: None for key in TASK_ORDER})
+    # 视觉报告把已完成计数读回较小值时的可疑次数；连续多次才接受回退。
+    progress_regressions: dict[str, int] = field(default_factory=dict)
     phase: str = "navigate_welfare"
     target: str | None = None
     substate: dict[str, bool] = field(default_factory=dict)
@@ -82,6 +84,9 @@ class Workflow(
     skipped_tasks: set[str] = field(default_factory=set)
     confirmed_unavailable_tasks: set[str] = field(default_factory=set)
     same_template_revealed: bool = False
+    # 视觉报告里连续“看不到做同款”的次数。做同款的任务行会随滚动进出视口，
+    # 单次漏报不足以判定缺席；连续多次且每次都读到其它固定任务才算证据。
+    same_template_absent_reports: int = 0
     terminal_restore: bool = False
     recovering: bool = False
     recover_phase: str | None = None
@@ -94,10 +99,24 @@ class Workflow(
     takeover_steps: int = 0
     local_failure_streak: int = 0
     last_local_failure: str = ""
+    # 深度介入：本地已确认失效（零增长 / 观测失明）后交给 VLM 换策略，
+    # 而不是由本地直接抛错终止。escalation_kind 为空表示未在深度介入。
+    escalation_kind: str = ""
+    escalation_reason: str = ""
+    escalation_steps: int = 0
+    zero_growth_escalations: int = 0
+    blind_escalations: int = 0
+    # 同一任务“动作成功但计数零增长”的连续轮次；达到阈值即触发深度介入。
+    zero_growth_rounds: int = 0
+    zero_growth_target: str | None = None
     extra_task_steps: int = 0
     extra_task_reports: int = 0
     extra_tasks_done: bool = False
     extra_task_notes: list[str] = field(default_factory=list)
+    # 巡查阶段“连续无新增收获”的步数：模型重复做已完成任务时累加，
+    # 达到阈值即收尾，避免把 24 步预算全花在重做固定任务上。
+    extra_task_idle_steps: int = 0
+    extra_task_seen_entries: list[str] = field(default_factory=list)
 
     def dispatch(
         self,
@@ -266,10 +285,18 @@ class Workflow(
         if not result.ok:
             return result
         if self.phase == "open_exchange" and name == "tap" and result.data.get("stage") == "welfare":
+            payload: dict[str, Any] = {"stage": "welfare", "visual_replan": True}
+            if (
+                observation is not None
+                and observation.stage == "welfare"
+                and "x" in args
+                and "y" in args
+            ):
+                payload["failed_tap"] = (int(args["x"]), int(args["y"]))
             return ToolResult(
                 False,
                 "兑换商城入口点击后仍停留在福利页，请依据最新截图重新定位",
-                {"stage": "welfare", "visual_replan": True},
+                payload,
             )
         return self._after_successful_action(name, args, result, observation)
 
@@ -331,13 +358,22 @@ class Workflow(
                 # 点击后没有当前目标页证据，不能把残留 WebView、活动页或错误
                 # 首页推进成 perform；下一轮把最新截图重新交给 VLMM。
                 stage = result.data.get("stage", "")
+                payload: dict[str, Any] = {
+                    "stage": stage,
+                    "visual_replan": True,
+                }
+                if (
+                    name == "tap"
+                    and observation is not None
+                    and stage == observation.stage
+                    and "x" in args
+                    and "y" in args
+                ):
+                    payload["failed_tap"] = (int(args["x"]), int(args["y"]))
                 return ToolResult(
                     False,
                     f"任务入口点击后未确认目标页（当前阶段={stage or '未知'}），请依据最新截图换策略",
-                    {
-                        "stage": stage,
-                        "visual_replan": True,
-                    },
+                    payload,
                 )
             self.phase = "perform"
             self.substate = {}

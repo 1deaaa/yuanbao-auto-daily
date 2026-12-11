@@ -14,6 +14,7 @@ from .constants import (
     TASK_ENTRY_ROW_MARKERS,
     TASK_LABELS,
     TASK_MAX_PROGRESS,
+    STABLE_MISSING_TASK_SCROLLS,
     TASK_ORDER,
     TASK_STATE_SCHEMA,
     TASK_TARGET_COUNTS,
@@ -49,6 +50,8 @@ class WorkflowStateMixin:
         self.daily_ability_experience_opened = False
         self.daily_ability_voice_submitted = False
         self.progress = {key: None for key in TASK_ORDER}
+        # 视觉报告把已完成的计数读回 0 时，先累计可疑次数；连续多次才接受回退。
+        self.progress_regressions: dict[str, int] = {}
         self.task_targets = {}
         self.skipped_tasks.clear()
         self.confirmed_unavailable_tasks.clear()
@@ -151,9 +154,18 @@ class WorkflowStateMixin:
             }
             self.skipped_tasks = restored_skips
         if self.config.force_all_daily_tasks:
-            # 固定任务即使在上次运行中被误标为未提供，也必须重新按今日页面进度核验。
+            # 固定任务必须重新按今日页面进度核验，无日期的历史跳过一律作废；
+            # 只有当日已用完整目录确认的缺席才保留——否则真缺席的日子每次
+            # 重启都要重新空转（12-06 做同款：三次启动各白烧一轮）。
+            same_day_absent = (
+                state.get("absent_confirmed_date") == today
+                and "same_template" in self.confirmed_unavailable_tasks
+            )
             self.skipped_tasks.clear()
             self.confirmed_unavailable_tasks.clear()
+            if same_day_absent:
+                self.confirmed_unavailable_tasks.add("same_template")
+                self.skipped_tasks.add("same_template")
         if (
             "same_template" in self.skipped_tasks
             and "same_template" not in self.confirmed_unavailable_tasks
@@ -214,6 +226,13 @@ class WorkflowStateMixin:
                 "task_targets": dict(self.task_targets),
                 "skipped_tasks": sorted(self.skipped_tasks),
                 "confirmed_unavailable_tasks": sorted(self.confirmed_unavailable_tasks),
+                # 缺席结论带当日标记：强制任务模式会清空无日期的历史跳过，
+                # 但当日靠完整目录+有界滚动确认的缺席必须跨重启保留。
+                "absent_confirmed_date": (
+                    datetime.now(ZoneInfo(self.config.timezone_name)).date().isoformat()
+                    if "same_template" in self.confirmed_unavailable_tasks
+                    else None
+                ),
             }
         )
         write_daily_state(self.config.state_path, state)
@@ -240,6 +259,13 @@ class WorkflowStateMixin:
     def _select_next(self) -> None:
         self._clear_recovery("任务推进")
         self.prompt_retry_serial = 0
+        # 零增长轮次按任务统计：切换任务时清零，避免上一个任务的停滞
+        # 计数带到下一个任务，导致新任务刚开始就被误判为无法落账。
+        self.zero_growth_rounds = 0
+        self.zero_growth_target = None
+        self.zero_growth_escalations = 0
+        if getattr(self, "escalation_kind", ""):
+            self.exit_takeover("已切换任务")
         # 切换任务时清掉上一轮留下的测试短语标记：否则拍题这类不需要
         # input_test_prompt 的任务会继承上一个任务的标记，发送校验把
         # 应用自己填好的拍照题干误判成“不是固定测试文本”而一直拒绝提交。
@@ -269,6 +295,7 @@ class WorkflowStateMixin:
             if self.phase != "extra_tasks":
                 self.extra_task_steps = 0
                 self.extra_task_reports = 0
+                self.extra_task_idle_steps = 0
                 print("固定任务已完成，进入新增任务巡查（排除邀请和外部影响）")
             self.phase = "extra_tasks"
             self.substate = {}
@@ -282,6 +309,16 @@ class WorkflowStateMixin:
         setter = getattr(self.executor, "set_prompt_variant", None)
         if callable(setter):
             setter(None)
+
+
+    def note_input_prerequisite(self, message: str) -> None:
+        """记录“发送前必须先填文本”的本地前置条件，下一轮直接补填。"""
+        if "必须先调用 input_test_prompt" in message:
+            self.substate["input_prerequisite"] = True
+
+
+    def clear_input_prerequisite(self) -> None:
+        self.substate.pop("input_prerequisite", None)
 
     def _task_target(self, key: str) -> int:
         """返回任务的目标次数；页面给出的口径优先于默认常量。"""
@@ -394,8 +431,16 @@ class WorkflowStateMixin:
         return ToolResult(True, "每日任务与奖品使用均已完成，本轮进入下一次等待")
 
 
-    def can_conclude_target_unavailable(self, observation: Observation) -> bool:
-        """完整目录多次滚动仍不含当前任务时，确认页面没有提供该任务。"""
+    def can_conclude_target_unavailable(
+        self, observation: Observation, *, stable_scrolls: int = 0
+    ) -> bool:
+        """完整目录多次滚动仍不含当前任务时，确认页面没有提供该任务。
+
+        `stable_scrolls` 是调用方累计的“已稳定滚动且目标仍缺失”次数。强制模式
+        不是“永不收敛”：页面确实没有这项任务时，必须给一条有界出口，否则会
+        一直滑动把步数耗尽（2026-12-06 复跑实测就是这样空转的）。因此强制模式
+        要求双倍的稳定滚动证据才允许收敛。
+        """
         if self.phase != "open_target" or self.target not in TASK_ENTRY_ROW_MARKERS:
             return False
         if observation.stage != "welfare":
@@ -408,9 +453,6 @@ class WorkflowStateMixin:
         target_markers = TASK_ENTRY_ROW_MARKERS[self.target]
         if any(any(marker.lower() in text for marker in target_markers) for text in visible):
             return False
-        if self.config.force_all_daily_tasks:
-            # 用户要求所有固定每日任务都必须尝试；缺少节点或完整目录不构成完成证据。
-            return False
         other_rows = 0
         for key, row_markers in TASK_ENTRY_ROW_MARKERS.items():
             if key == self.target:
@@ -420,17 +462,26 @@ class WorkflowStateMixin:
                 for text in visible
             ):
                 other_rows += 1
-        return other_rows >= 2 and any(
+        evidence = other_rows >= 2 and any(
             marker in " ".join(visible) for marker in ("每日任务", "当日凌晨", "已完成")
         )
+        if not evidence:
+            return False
+        if self.config.force_all_daily_tasks:
+            return stable_scrolls >= STABLE_MISSING_TASK_SCROLLS * 2
+        return True
 
 
-    def skip_unavailable_target(self, observation: Observation | None = None) -> bool:
+    def skip_unavailable_target(
+        self, observation: Observation | None = None, *, stable_scrolls: int = 0
+    ) -> bool:
         """仅将页面证实未提供的目标记入恢复状态；普通失败不可跳过。"""
         if self.target not in TASK_ORDER:
             return False
         if self.config.force_all_daily_tasks:
-            if observation is None or not self.can_conclude_target_unavailable(observation):
+            if observation is None or not self.can_conclude_target_unavailable(
+                observation, stable_scrolls=stable_scrolls
+            ):
                 print("强制任务模式：未获得完整目录缺席证据，不跳过当前任务")
                 return False
             self.confirmed_unavailable_tasks.add(self.target)

@@ -725,10 +725,12 @@ class ExecutorNavigationMixin:
 
         注意：福利 WebView 持续重绘时 dump 可能连续超时；旧代码在每次超时后
         都做标准化滑动，把任务列表推离顶部。滑动只应在至少一次成功 dump 之后
-        仍停留福利页时执行，dump 超时只等待重试。
+        仍停留福利页时执行，dump 超时只等待 Activity 切换或重试，避免多次
+        阻塞在 uiautomator 超时上。
         """
         deadline = time.monotonic() + ENTRY_NAVIGATION_TIMEOUT
         dumped_once = False
+        time.sleep(0.8)
         latest = self.observe()
         if latest.stage != "welfare":
             # 第一次观测可能正好落在 Activity 切换中；连续两次仍是非福利页
@@ -747,8 +749,17 @@ class ExecutorNavigationMixin:
             return latest
         if latest.nodes:
             dumped_once = True
+        activity_fn = getattr(self.device, "activity", None)
+        screenshot_fn = getattr(self.device, "screenshot", None)
         while time.monotonic() < deadline:
             time.sleep(ENTRY_NAVIGATION_POLL_INTERVAL)
+            if not latest.nodes and callable(activity_fn) and is_welfare_activity(latest.activity):
+                try:
+                    current_activity = activity_fn()
+                except AgentError:
+                    current_activity = latest.activity
+                if is_welfare_activity(current_activity):
+                    continue
             latest = self.observe()
             if latest.stage != "welfare":
                 self._welfare_context = False
@@ -759,6 +770,11 @@ class ExecutorNavigationMixin:
                 elif getattr(self, "_welfare_context", False):
                     # 已确认仍在任务列表且层级可读，位置才需要标准化。
                     self.normalize_welfare_scroll()
+        if not latest.nodes and callable(screenshot_fn) and is_welfare_activity(latest.activity):
+            try:
+                return replace(latest, image=screenshot_fn())
+            except AgentError:
+                pass
         return latest
 
 

@@ -145,11 +145,13 @@ class WaydroidRuntime:
         self._start_session()
         self._session_started = True
 
-    def discover_device(self, configured: str) -> Device:
+    def discover_device(
+        self, configured: str, server_port: int | None = None
+    ) -> Device:
         """必要时启动会话，并等待容器 IP 与 ADB 都可用。"""
         value = configured.strip()
         if value and value.lower() != "auto":
-            return Device.discover(value)
+            return Device.discover(value, server_port=server_port)
 
         self.managed = True
         status = self._status()
@@ -180,7 +182,8 @@ class WaydroidRuntime:
                     continue
                 ip = self._extract_ip(status)
                 if ip:
-                    device = Device(f"{ip}:5555")
+                    device = Device(f"{ip}:5555", server_port=server_port)
+                    device.start_server()
                     try:
                         device.connect()
                         remaining = max(1.0, deadline - time.monotonic())

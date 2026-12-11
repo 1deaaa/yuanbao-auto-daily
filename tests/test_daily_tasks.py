@@ -17,6 +17,7 @@ from yuanbao_daily.constants import (
     DAILY_ABILITY_BUTTON_CHECK_LIMIT,
     DAILY_ABILITY_UNAVAILABLE_EVIDENCE,
     WELFARE_TASK_CATALOG_SCROLL_MAX_ATTEMPTS,
+    WEBVIEW_UI_DUMP_TIMEOUT,
 )
 from yuanbao_daily.reporting import (
     _set_copy_button_text_if_alive,
@@ -992,7 +993,9 @@ class 元宝任务测试(unittest.TestCase):
         # 福利页给足重试预算：退化成纯截图会改变图片 hash、触发换页并打断
         # 提示词前缀缓存，整轮请求按全价重算。外层 probe 负责重新观测，
         # 内层 ui_dump 只做单次 dump，避免两层同时重试造成 90s/观测。
-        executor.device.ui_dump.assert_called_with(attempts=1, timeout=8)
+        executor.device.ui_dump.assert_called_with(
+            attempts=1, timeout=WEBVIEW_UI_DUMP_TIMEOUT
+        )
         output.assert_called()
 
     def test_福利WebView首轮无文本时延迟重读任务目录(self):
@@ -1024,8 +1027,8 @@ class 元宝任务测试(unittest.TestCase):
         self.assertEqual(task.parse_local_welfare_progress(observation)["available_tasks"], ["writing"])
         executor.device.ui_dump.assert_has_calls(
             [
-                unittest.mock.call(attempts=1, timeout=8),
-                unittest.mock.call(attempts=1, timeout=8),
+                unittest.mock.call(attempts=1, timeout=WEBVIEW_UI_DUMP_TIMEOUT),
+                unittest.mock.call(attempts=1, timeout=WEBVIEW_UI_DUMP_TIMEOUT),
             ]
         )
         executor.normalize_welfare_scroll.assert_called_once()

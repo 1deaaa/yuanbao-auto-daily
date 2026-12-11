@@ -85,6 +85,24 @@ def _first_env(
     return default
 
 
+def _env_optional_int(
+    name: str,
+    env: Mapping[str, str] | None = None,
+) -> int | None:
+    """读取可选整数；空值表示使用 adb 默认端口（5037）。"""
+    source = os.environ if env is None else env
+    raw = source.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise AgentError(f"配置 {name} 必须是整数") from exc
+    if not 1024 <= value <= 65535:
+        raise AgentError(f"配置 {name} 必须是 1024~65535 的端口号")
+    return value
+
+
 def _env_int(
     name: str,
     default: int,
@@ -152,6 +170,9 @@ class Config:
     base_url: str
     api_key: str
     device: str
+    # 独立 ADB server 端口：多实例并行时每个实例各用一个 server，
+    # 避免共用 5037 时的串行锁竞争（并发 dump 会互相拖死）。
+    adb_server_port: int | None
     stop_waydroid_after_run: bool
     auto_accept_protocol: bool
     run_time: str
@@ -237,6 +258,7 @@ class Config:
             base_url=base_url,
             api_key=api_key,
             device=_first_env("ANDROID_DEVICE", default=DEFAULT_DEVICE, env=merged),
+            adb_server_port=_env_optional_int("ADB_SERVER_PORT", env=merged),
             stop_waydroid_after_run=_env_bool(
                 "STOP_WAYDROID_AFTER_RUN", DEFAULT_STOP_WAYDROID_AFTER_RUN, env=merged
             ),

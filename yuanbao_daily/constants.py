@@ -382,7 +382,13 @@ UI_DUMP_OPTIONS = ("--compressed",)
 WEBVIEW_UI_DUMP_ATTEMPTS = 2
 
 
-WEBVIEW_UI_DUMP_TIMEOUT = 8
+# uiautomator dump 在 Chromium WebView 上的真实耗时（2026-12-11 在 emulator-5556
+# 实测 3 次）：8.22s 成功、11.02s（could not get idle state）、0.15s 命中空闲。
+# 也就是说页面持续重绘时 uiautomator 会一直等到自己内部超时才返回，普遍落在
+# 8~11 秒，而旧值 8 秒正好卡在分布中间：实测单实例下 5 步里仍有 5~11 次
+# 「ADB 超时：shell」，每次都退化成纯截图观测（多一次视觉请求、多一次图片 hash
+# 变化）。给到 15 秒覆盖实测上界，把"必然超时"改成"通常成功"，比多等 7 秒划算。
+WEBVIEW_UI_DUMP_TIMEOUT = 15
 
 
 WEBVIEW_UI_DUMP_RETRY_DELAY = 1.0

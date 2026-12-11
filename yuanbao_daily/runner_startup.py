@@ -51,8 +51,13 @@ def start_session(config: Config, runtime: WaydroidRuntime) -> Session:
         workflow: Workflow | None = None
         previous_stay_awake: str | None = None
         try:
-            device = runtime.discover_device(config.device)
-            print(f"设备={device.serial} 模型={config.model_id} 端点={config.base_url}")
+            device = runtime.discover_device(
+                config.device, server_port=config.adb_server_port
+            )
+            port = "" if device.server_port is None else f" adb端口={device.server_port}"
+            print(
+                f"设备={device.serial}{port} 模型={config.model_id} 端点={config.base_url}"
+            )
             if runtime.managed:
                 # 后台会话没有可见窗口，Android 屏幕超时会通过 Waydroid hardware 服务冻结容器。
                 previous_stay_awake = device.keep_awake()

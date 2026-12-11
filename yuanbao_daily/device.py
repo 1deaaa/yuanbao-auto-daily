@@ -50,14 +50,39 @@ def is_adb_transport_failure(error: BaseException) -> bool:
 class Device:
     """封装带明确 serial 的 ADB，绝不使用无目标 ADB。"""
 
-    def __init__(self, serial: str):
+    def __init__(self, serial: str, server_port: int | None = None):
         self.serial = serial
+        # 多实例并行时每个实例独占一个 adb server，避免 5037 上的串行锁竞争。
+        self.server_port = server_port
+
+    def _adb_base(self) -> list[str]:
+        """构造 adb 命令前缀；-P 是全局选项，必须放在子命令之前。"""
+        if self.server_port is None:
+            return ["adb"]
+        return ["adb", "-P", str(self.server_port)]
+
+    def start_server(self) -> None:
+        """确保本实例的 adb server 已就绪（幂等）。"""
+        if self.server_port is None:
+            return
+        try:
+            subprocess.run(
+                [*self._adb_base(), "start-server"],
+                capture_output=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise AgentError(f"ADB server 启动失败：{type(exc).__name__}") from exc
 
     @classmethod
-    def discover(cls, configured: str) -> "Device":
+    def discover(
+        cls, configured: str, server_port: int | None = None
+    ) -> "Device":
         serial = configured.strip()
         if serial and serial.lower() != "auto":
-            device = cls(serial)
+            device = cls(serial, server_port=server_port)
+            device.start_server()
             device.connect()
             return device
         try:
@@ -69,7 +94,8 @@ class Device:
         match = re.search(r"IP address:\s*(\d+\.\d+\.\d+\.\d+)", status)
         if not match:
             raise AgentError("Waydroid 没有提供容器 IP，请先启动容器")
-        device = cls(f"{match.group(1)}:5555")
+        device = cls(f"{match.group(1)}:5555", server_port=server_port)
+        device.start_server()
         device.connect()
         return device
 
@@ -77,7 +103,12 @@ class Device:
         try:
             # USB 序列号和本地模拟器序列号已经由 ADB 管理；只有网络设备需要先执行 connect。
             if ":" in self.serial:
-                subprocess.run(["adb", "connect", self.serial], capture_output=True, timeout=15, check=False)
+                subprocess.run(
+                    [*self._adb_base(), "connect", self.serial],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
             state = self.adb("get-state", timeout=15).decode("utf-8", errors="replace").strip()
         except (OSError, subprocess.SubprocessError) as exc:
             raise AgentError(f"ADB 连接失败：{type(exc).__name__}") from exc
@@ -179,7 +210,7 @@ class Device:
         raise AgentError(f"Android 默认网络未就绪（等待 {timeout:.0f} 秒；{last_detail}）")
 
     def adb(self, *args: str, timeout: float = 20, check: bool = True) -> bytes:
-        command = ["adb", "-s", self.serial, *args]
+        command = [*self._adb_base(), "-s", self.serial, *args]
         try:
             result = subprocess.run(command, capture_output=True, timeout=timeout, check=False)
         except subprocess.TimeoutExpired as exc:

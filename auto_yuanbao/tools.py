@@ -10,8 +10,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "function": {
             "name": "act",
             "description": (
-                "在设备上执行 1~5 个原子交互步骤。页面确定时可批量合并（如点输入框+填短提示词+点发送）；"
-                "页面未知或会跳页时保守只传 1 步。坐标均为当前截图原始像素坐标。"
+                "在设备上执行 1~5 个原子交互步骤。页面确定时可批量合并（如 [tap(输入框), type_short_prompt, tap(发送)]，"
+                "输入后程序会自动收起软键盘使底部发送按钮保持原位；或 [tap(菜单), sleep(1.0), tap(福利中心)] 一步回福利页）。"
+                "滑动推荐直接用 {\"op\":\"swipe\",\"direction\":\"up\"}（up=看下方，down=回顶部）。坐标均为当前截图原始像素。"
             ),
             "parameters": {
                 "type": "object",

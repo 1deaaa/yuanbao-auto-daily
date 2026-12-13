@@ -22,8 +22,8 @@ from .config import Config
 from .models import ScreenFrame, ToolResult, UsageRecord, UsageSummary
 from .tools import TOOL_DEFINITIONS
 
-TRIM_TARGET_TOKENS = 10000
-TRIM_TRIGGER_TOKENS = 36000
+TRIM_TARGET_TOKENS = 6500
+TRIM_TRIGGER_TOKENS = 22000
 MAX_TOOL_RESULT_CHARS = 500
 
 
@@ -58,7 +58,7 @@ def _estimate_message_tokens(msg: dict[str, Any]) -> int:
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "image_url":
-                # 长边 960 JPEG 约 550~750 token，按 700 估算
+                # 长边 768 JPEG 约 600~750 token，按 700 估算
                 tokens += 700
             elif "text" in part:
                 tokens += _estimate_text_tokens(str(part["text"]))

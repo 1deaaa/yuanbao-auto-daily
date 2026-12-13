@@ -119,6 +119,34 @@ class AdbDevice:
             self.shell("input", "keyevent", "KEYCODE_WAKEUP", timeout=10, check=False)
             self.shell("wm", "dismiss-keyguard", timeout=10, check=False)
 
+    def grant_runtime_permissions(self, package: str = TARGET_PACKAGE) -> None:
+        """预授元宝相机、麦克风与相册读取权限，彻底消除拍题/P图时的系统授权弹窗。"""
+        perms = (
+            "android.permission.CAMERA",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_EXTERNAL_STORAGE",
+            "android.permission.WRITE_EXTERNAL_STORAGE",
+        )
+        for perm in perms:
+            with contextlib.suppress(AdbError):
+                self.shell("pm", "grant", package, perm, timeout=8, check=False)
+
+    def is_keyboard_visible(self) -> bool:
+        """通过 dumpsys input_method 毫秒级检测软键盘当前是否弹出。"""
+        with contextlib.suppress(AdbError):
+            out = self.shell("dumpsys", "input_method", timeout=8, check=False)
+            return "mInputShown=true" in out
+        return False
+
+    def hide_keyboard_if_shown(self) -> bool:
+        """仅当软键盘确实弹出时发 BACK 收起，使发送按钮还原至截屏原始位置。"""
+        if self.is_keyboard_visible():
+            self.press_back()
+            time.sleep(0.4)
+            return True
+        return False
+
     def launch_app(self, package: str = TARGET_PACKAGE) -> None:
         """拉起指定应用到前台。"""
         self.shell(
@@ -216,6 +244,40 @@ class AdbDevice:
             return tiny.tobytes()
 
     @staticmethod
+    def frame_diff_mad(jpeg_a: bytes, jpeg_b: bytes) -> float:
+        """计算两张缩放 JPEG 的灰度平均绝对差，用于判断点击后画面是否真的变化。"""
+        try:
+            with Image.open(io.BytesIO(jpeg_a)) as ia, Image.open(io.BytesIO(jpeg_b)) as ib:
+                ga = ia.convert("L").resize((90, 134), Image.Resampling.BILINEAR).tobytes()
+                gb = ib.convert("L").resize((90, 134), Image.Resampling.BILINEAR).tobytes()
+            return AdbDevice._frame_mad(ga, gb)
+        except OSError:
+            return 255.0
+
+    @staticmethod
+    def annotate_missed_tap(jpeg_bytes: bytes, x: int, y: int) -> bytes:
+        """在截屏副本上用高对比度红圈十字标出未命中的点击坐标，供 VLM 下一帧肉眼校准。"""
+        from PIL import ImageDraw
+
+        try:
+            with Image.open(io.BytesIO(jpeg_bytes)) as opened:
+                canvas = opened.convert("RGB")
+            draw = ImageDraw.Draw(canvas)
+            w, h = canvas.size
+            cx = max(0, min(w - 1, int(x)))
+            cy = max(0, min(h - 1, int(y)))
+            r = 14
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 255, 255), width=6)
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 20, 20), width=3)
+            draw.line((cx - 22, cy, cx + 22, cy), fill=(255, 20, 20), width=3)
+            draw.line((cx, cy - 22, cx, cy + 22), fill=(255, 20, 20), width=3)
+            buf = io.BytesIO()
+            canvas.save(buf, format="JPEG", quality=82, optimize=True)
+            return buf.getvalue()
+        except OSError:
+            return jpeg_bytes
+
+    @staticmethod
     def _frame_mad(a: bytes, b: bytes) -> float:
         if len(a) != len(b) or not a:
             return 255.0
@@ -308,8 +370,8 @@ class AdbDevice:
     def press_back(self) -> None:
         self.shell("input", "keyevent", "KEYCODE_BACK", timeout=10)
 
-    def clear_and_type(self, text: str) -> None:
-        """清空当前聚焦输入框并输入纯 ASCII 文本。"""
+    def clear_and_type(self, text: str, *, hide_keyboard: bool = False) -> None:
+        """清空当前聚焦输入框并输入纯 ASCII 文本；可选自动收起软键盘还原按钮位置。"""
         # Ctrl+A 后删除，清理残留草稿
         with contextlib.suppress(AdbError):
             self.shell("input", "keycombination", "113", "29", timeout=8, check=False)
@@ -318,6 +380,9 @@ class AdbDevice:
         if not encoded:
             raise AdbError("待输入文本为空或不含可用 ASCII 字符")
         self.shell("input", "text", encoded, timeout=15)
+        if hide_keyboard:
+            time.sleep(0.25)
+            self.hide_keyboard_if_shown()
 
     def push_test_image(self, local_path: Path) -> str:
         """推送测试图片到相册并触发媒体扫描，确保拍题/P图可选中最新图片。"""

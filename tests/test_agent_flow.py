@@ -163,6 +163,50 @@ class TestAgentFlow(unittest.TestCase):
             self.assertEqual(outcome.exit_code, EXIT_MANUAL_ACTION)
             self.assertEqual(outcome.status, "MANUAL_REQUIRED")
 
+    def test_missed_tap_triggers_red_circle_self_correction(self) -> None:
+        """单点 tap 后画面几乎无变化时，下一帧应自动带红圈标注与校准提示。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            same_jpeg = _jpeg_bytes((100, 120, 140))
+
+            class _StaticDevice(_FakeDevice):
+                def capture_frame(self) -> ScreenFrame:
+                    return ScreenFrame(
+                        jpeg_bytes=same_jpeg,
+                        image_width=648,
+                        image_height=960,
+                        device_width=1080,
+                        device_height=1600,
+                        image_sha256=hashlib.sha256(same_jpeg).hexdigest(),
+                        foreground_package=TARGET_PACKAGE,
+                        foreground_activity=".Main",
+                        captured_at=1.0,
+                    )
+
+            seen_statuses: list[str] = []
+            seen_shas: list[str] = []
+
+            class _SpyVlm(_FakeVlm):
+                def decide_next(self, frame: ScreenFrame, status_text: str):
+                    seen_statuses.append(status_text)
+                    seen_shas.append(frame.image_sha256)
+                    return super().decide_next(frame, status_text)
+
+            dev = _StaticDevice()
+            vlm = _SpyVlm(
+                [
+                    ("act", {"steps": [{"op": "tap", "x": 580, "y": 238}]}),
+                    ("need_human", {"reason": "stop"}),
+                ]
+            )
+            agent = DailyAgent(cfg, dev, vlm)
+            agent.run()
+
+            self.assertEqual(len(seen_statuses), 2)
+            # 第 2 帧因画面未变，触发红圈自纠：提示含校准文案且图片 SHA 发生变化
+            self.assertIn("红色圆圈十字", seen_statuses[1])
+            self.assertNotEqual(seen_shas[0], seen_shas[1])
+
 
 if __name__ == "__main__":
     unittest.main()

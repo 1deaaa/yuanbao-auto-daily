@@ -76,11 +76,11 @@ class Config:
     card_name: str = "QQ超级会员3天卡"
     scan_extra_tasks: bool = True
     timezone_name: str = "Asia/Shanghai"
-    max_steps: int = 80
-    max_cost_units: float = 450000.0
+    max_steps: int = 120
+    max_cost_units: float = 1200000.0
     max_stale_steps: int = 8
-    image_max_side: int = 960
-    image_jpeg_quality: int = 80
+    image_max_side: int = 768
+    image_jpeg_quality: int = 78
     generation_wait_timeout: float = 20.0
     gateway_down_budget_seconds: float = 600.0
 
@@ -170,11 +170,11 @@ class Config:
             card_name=get("CARD_NAME", "QQ超级会员3天卡"),
             scan_extra_tasks=_parse_bool(get("SCAN_EXTRA_TASKS") or None, True),
             timezone_name=get("TIMEZONE", "Asia/Shanghai"),
-            max_steps=_parse_int(get("MAX_STEPS") or None, 80, minimum=5),
-            max_cost_units=_parse_float(get("MAX_COST_UNITS") or None, 450000.0, minimum=1000.0),
+            max_steps=_parse_int(get("MAX_STEPS") or None, 120, minimum=5),
+            max_cost_units=_parse_float(get("MAX_COST_UNITS") or None, 1200000.0, minimum=1000.0),
             max_stale_steps=_parse_int(get("MAX_STALE_STEPS") or None, 8, minimum=2),
-            image_max_side=_parse_int(get("IMAGE_MAX_SIDE") or None, 960, minimum=360),
-            image_jpeg_quality=_parse_int(get("IMAGE_JPEG_QUALITY") or None, 80, minimum=40),
+            image_max_side=_parse_int(get("IMAGE_MAX_SIDE") or None, 768, minimum=360),
+            image_jpeg_quality=_parse_int(get("IMAGE_JPEG_QUALITY") or None, 78, minimum=40),
             generation_wait_timeout=_parse_float(
                 get("GENERATION_WAIT_TIMEOUT") or None, 20.0, minimum=3.0
             ),

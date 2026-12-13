@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -53,6 +54,8 @@ class DailyAgent:
         self._transient_streak = 0
         self._gateway_down_since: float | None = None
         self._format_error_streak = 0
+        self._last_tap_points: list[tuple[int, int]] = []
+        self._last_raw_jpeg: bytes | None = None
 
     def _phase_instruction(self, step: int) -> str:
         """构建极简动态状态提示，放在最新观测末尾，不污染固定前缀。"""
@@ -114,8 +117,8 @@ class DailyAgent:
             elif op == "swipe":
                 dur = int(item.get("duration_ms", 420))
                 direction = str(item.get("direction", "")).strip().lower()
+                w, h = frame.image_width, frame.image_height
                 if direction in {"up", "down", "left", "right"}:
-                    w, h = frame.image_width, frame.image_height
                     if direction == "up":
                         x1, y1, x2, y2 = w // 2, round(h * 0.78), w // 2, round(h * 0.24)
                     elif direction == "down":
@@ -124,12 +127,18 @@ class DailyAgent:
                         x1, y1, x2, y2 = round(w * 0.8), h // 2, round(w * 0.2), h // 2
                     else:
                         x1, y1, x2, y2 = round(w * 0.2), h // 2, round(w * 0.8), h // 2
+                elif "y1" in item and "y2" in item:
+                    # 兼容模型垂直滑动时省略 x2 或使用 x 作为横坐标的常见写法
+                    x1 = int(item.get("x1", item.get("x", w // 2)))
+                    x2 = int(item.get("x2", x1))
+                    y1, y2 = int(item["y1"]), int(item["y2"])
+                elif "x1" in item and "x2" in item:
+                    y1 = int(item.get("y1", item.get("y", h // 2)))
+                    y2 = int(item.get("y2", y1))
+                    x1, x2 = int(item["x1"]), int(item["x2"])
                 else:
-                    required = ("x1", "y1", "x2", "y2")
-                    if any(k not in item for k in required):
-                        return ToolResult(False, f"第 {idx} 步 swipe 缺少起止坐标或 direction"), markers
-                    x1, y1 = int(item["x1"]), int(item["y1"])
-                    x2, y2 = int(item["x2"]), int(item["y2"])
+                    # 缺省滑动默认向下浏览（手指上滑）
+                    x1, y1, x2, y2 = w // 2, round(h * 0.78), w // 2, round(h * 0.24)
                 dx1, dy1 = frame.to_device_xy(x1, y1)
                 dx2, dy2 = frame.to_device_xy(x2, y2)
                 markers.append((x1, y1, "swipe"))
@@ -146,7 +155,14 @@ class DailyAgent:
                 executed_notes.append(f"sleep({sec:.1f}s)")
             elif op == "type_short_prompt":
                 prompt = generate_connectivity_prompt()
-                self.device.clear_and_type(prompt)
+                has_following_tap = any(
+                    isinstance(nxt, dict) and nxt.get("op") == "tap"
+                    for nxt in raw_steps[idx:5]
+                )
+                try:
+                    self.device.clear_and_type(prompt, hide_keyboard=has_following_tap)
+                except TypeError:
+                    self.device.clear_and_type(prompt)
                 executed_notes.append("type_short_prompt")
                 time.sleep(0.3)
             elif op == "type_text":
@@ -161,7 +177,14 @@ class DailyAgent:
                         ),
                         markers,
                     )
-                self.device.clear_and_type(text)
+                has_following_tap = any(
+                    isinstance(nxt, dict) and nxt.get("op") == "tap"
+                    for nxt in raw_steps[idx:5]
+                )
+                try:
+                    self.device.clear_and_type(text, hide_keyboard=has_following_tap)
+                except TypeError:
+                    self.device.clear_and_type(text)
                 executed_notes.append(f"type_text(len={len(text)})")
                 time.sleep(0.3)
             else:
@@ -314,6 +337,17 @@ class DailyAgent:
         """驱动完整每日任务主循环。"""
         started_dt = datetime.now(ZoneInfo(self.config.timezone_name))
         started_mono = time.monotonic()
+
+        # 启动前确定性机械准备：预授相机/相册/麦克风权限 + 预推测试图片到相册首位
+        grant_fn = getattr(self.device, "grant_runtime_permissions", None)
+        if callable(grant_fn):
+            grant_fn(TARGET_PACKAGE)
+        if self.config.test_image_path.is_file():
+            try:
+                self.device.push_test_image(self.config.test_image_path)
+            except AdbError:
+                pass
+
         self.device.launch_app(TARGET_PACKAGE)
         # 等待冷启开屏页越过纯白 Logo 进入主界面，避免首轮浪费 VLM 请求在等待开屏上
         wait_launched = getattr(self.device, "wait_app_launched", None)
@@ -351,9 +385,33 @@ class DailyAgent:
                     final_summary = stale_err
                     break
 
+                raw_jpeg = frame.jpeg_bytes
                 status_text = self._phase_instruction(step)
+
+                # 视觉自纠闭环：上次含 tap 的 act 执行后若画面几乎无变化（MAD < 1.5），
+                # 在本帧上用红圈十字标出刚才的实际落点，让 VLM 肉眼直接校准偏移。
+                frame_for_vlm = frame
+                if (
+                    self._last_tap_points
+                    and self._last_raw_jpeg is not None
+                    and AdbDevice.frame_diff_mad(self._last_raw_jpeg, raw_jpeg) < 1.5
+                ):
+                    marked_jpeg = raw_jpeg
+                    for mx, my in self._last_tap_points[:3]:
+                        marked_jpeg = AdbDevice.annotate_missed_tap(marked_jpeg, mx, my)
+                    pts_desc = "、".join(f"({mx},{my})" for mx, my in self._last_tap_points[:3])
+                    frame_for_vlm = replace(
+                        frame,
+                        jpeg_bytes=marked_jpeg,
+                        image_sha256=hashlib.sha256(marked_jpeg).hexdigest(),
+                    )
+                    status_text += (
+                        f"\n⚠️ 上次点击 {pts_desc} 后画面几乎无变化（可能点偏），"
+                        "已用红色圆圈十字在本图上标出刚才的实际落点，请对照目标按钮修正坐标后再点！"
+                    )
+
                 try:
-                    name, args, call_id, usage = self.vlm.decide_next(frame, status_text)
+                    name, args, call_id, usage = self.vlm.decide_next(frame_for_vlm, status_text)
                     self._transient_streak = 0
                     self._gateway_down_since = None
                     self._format_error_streak = 0
@@ -392,6 +450,14 @@ class DailyAgent:
                     result = ToolResult(False, f"设备操作异常：{exc}")
                     markers = []
                     terminal = None
+
+                # 记录本轮所有 tap 落点，供下一帧判断是否触发视觉红圈自纠
+                self._last_raw_jpeg = raw_jpeg
+                tap_pts = [(x, y) for x, y, kind in markers if kind == "tap"]
+                if name == "act" and result.ok and tap_pts:
+                    self._last_tap_points = tap_pts
+                else:
+                    self._last_tap_points = []
 
                 self.vlm.record_tool_result(call_id, result)
                 elapsed = time.monotonic() - step_t0

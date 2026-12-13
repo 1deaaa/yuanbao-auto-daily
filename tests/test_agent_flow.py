@@ -203,9 +203,148 @@ class TestAgentFlow(unittest.TestCase):
             agent.run()
 
             self.assertEqual(len(seen_statuses), 2)
-            # 第 2 帧因画面未变，触发红圈自纠：提示含校准文案且图片 SHA 发生变化
+            # 第 2 帧因画面未变，触发 ZoomClick + 红圈自纠：提示含校准文案且图片 SHA 发生变化
             self.assertIn("红色圆圈十字", seen_statuses[1])
+            self.assertIn("局部无损放大", seen_statuses[1])
+            self.assertIn("已使用", seen_statuses[1])
             self.assertNotEqual(seen_shas[0], seen_shas[1])
+
+    def test_zoom_in_tool_and_swipe_boundary_warning(self) -> None:
+        """主动调用 zoom_in 与滑动触底（MAD<1.5）应分别触发局部放大帧与边界停止告警。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            same_jpeg = _jpeg_bytes((80, 90, 100))
+
+            class _StaticDevice(_FakeDevice):
+                def capture_frame(self) -> ScreenFrame:
+                    return ScreenFrame(
+                        jpeg_bytes=same_jpeg,
+                        image_width=518,
+                        image_height=768,
+                        device_width=1080,
+                        device_height=1600,
+                        image_sha256=hashlib.sha256(same_jpeg).hexdigest(),
+                        foreground_package=TARGET_PACKAGE,
+                        foreground_activity=".Main",
+                        captured_at=1.0,
+                    )
+
+            seen_statuses: list[str] = []
+            seen_shas: list[str] = []
+
+            class _SpyVlm(_FakeVlm):
+                def decide_next(self, frame: ScreenFrame, status_text: str):
+                    seen_statuses.append(status_text)
+                    seen_shas.append(frame.image_sha256)
+                    return super().decide_next(frame, status_text)
+
+            dev = _StaticDevice()
+            vlm = _SpyVlm(
+                [
+                    ("zoom_in", {"x": 135, "y": 715, "note": "看清做同款小按钮"}),
+                    ("act", {"steps": [{"op": "swipe", "direction": "up"}]}),
+                    ("need_human", {"reason": "done"}),
+                ]
+            )
+            agent = DailyAgent(cfg, dev, vlm)
+            agent.run()
+
+            self.assertEqual(len(seen_statuses), 3)
+            self.assertIn("局部无损放大", seen_statuses[1])
+            self.assertNotEqual(seen_shas[0], seen_shas[1])
+            self.assertIn("到达页面边界", seen_statuses[2])
+            self.assertIn("严禁继续同方向空滑", seen_statuses[2])
+
+    def test_type_preserves_keyboard_when_already_shown_and_forwards_clear_flag(self) -> None:
+        """截屏时软键盘已展开，执行输入+点击发送时应保持键盘不收起，防止发送按钮下移点空。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            recorded: list[tuple[str, bool, bool]] = []
+
+            class _KbdUpDevice(_FakeDevice):
+                def is_keyboard_visible(self) -> bool:
+                    return True
+
+                def clear_and_type(
+                    self,
+                    text: str,
+                    *,
+                    hide_keyboard: bool = False,
+                    clear_existing: bool = True,
+                ) -> None:
+                    recorded.append((text, hide_keyboard, clear_existing))
+
+            dev = _KbdUpDevice()
+            vlm = _FakeVlm(
+                [
+                    (
+                        "act",
+                        {
+                            "steps": [
+                                {"op": "type_short_prompt", "clear": False},
+                                {"op": "tap", "x": 485, "y": 440},
+                            ]
+                        },
+                    ),
+                    ("need_human", {"reason": "done"}),
+                ]
+            )
+            DailyAgent(cfg, dev, vlm).run()
+            self.assertEqual(len(recorded), 1)
+            _, hide_kbd, clear_ex = recorded[0]
+            self.assertFalse(hide_kbd)
+            self.assertFalse(clear_ex)
+
+    def test_typing_batch_does_not_trigger_missed_tap_zoom_false_alarm(self) -> None:
+        """含文本录入的发送连招即便新旧回复同位覆盖导致 MAD<1.5，也不得误报点偏放大。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            same_jpeg = _jpeg_bytes((110, 130, 150))
+
+            class _StaticChatDevice(_FakeDevice):
+                def capture_frame(self) -> ScreenFrame:
+                    return ScreenFrame(
+                        jpeg_bytes=same_jpeg,
+                        image_width=518,
+                        image_height=768,
+                        device_width=1080,
+                        device_height=1600,
+                        image_sha256=hashlib.sha256(same_jpeg).hexdigest(),
+                        foreground_package=TARGET_PACKAGE,
+                        foreground_activity=".Main",
+                        captured_at=1.0,
+                    )
+
+            seen_statuses: list[str] = []
+            seen_shas: list[str] = []
+
+            class _SpyVlm(_FakeVlm):
+                def decide_next(self, frame: ScreenFrame, status_text: str):
+                    seen_statuses.append(status_text)
+                    seen_shas.append(frame.image_sha256)
+                    return super().decide_next(frame, status_text)
+
+            dev = _StaticChatDevice()
+            vlm = _SpyVlm(
+                [
+                    (
+                        "act",
+                        {
+                            "steps": [
+                                {"op": "tap", "x": 250, "y": 700},
+                                {"op": "type_short_prompt"},
+                                {"op": "tap", "x": 475, "y": 705},
+                            ],
+                            "wait_settled": True,
+                        },
+                    ),
+                    ("need_human", {"reason": "done"}),
+                ]
+            )
+            DailyAgent(cfg, dev, vlm).run()
+            self.assertEqual(len(seen_statuses), 2)
+            self.assertNotIn("可能点偏", seen_statuses[1])
+            self.assertEqual(seen_shas[0], seen_shas[1])
 
 
 if __name__ == "__main__":

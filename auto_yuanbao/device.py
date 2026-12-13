@@ -20,6 +20,8 @@ from PIL import Image
 
 from .config import TARGET_PACKAGE
 from .models import ScreenFrame
+from .vision import annotate_missed_tap as _vision_annotate_missed_tap
+from .vision import is_spacebar_narrow_cjk, render_axis_grid
 
 _ESCAPE_ADB_CHARS = set("()<>|;&*\\~\"'`$!?")
 _WINDOW_FOCUS_RE = re.compile(
@@ -218,8 +220,9 @@ class AdbDevice:
             else:
                 img_w, img_h = dev_w, dev_h
                 resized = rgb
+            gridded = render_axis_grid(resized)
             buf = io.BytesIO()
-            resized.save(buf, format="JPEG", quality=self.image_jpeg_quality, optimize=True)
+            gridded.save(buf, format="JPEG", quality=self.image_jpeg_quality, optimize=True)
             jpeg_bytes = buf.getvalue()
 
         pkg, act = self.foreground_info()
@@ -234,6 +237,7 @@ class AdbDevice:
             foreground_package=pkg,
             foreground_activity=act,
             captured_at=time.time(),
+            raw_png=raw_png,
         )
 
     def _capture_tiny_gray(self) -> bytes:
@@ -257,25 +261,7 @@ class AdbDevice:
     @staticmethod
     def annotate_missed_tap(jpeg_bytes: bytes, x: int, y: int) -> bytes:
         """在截屏副本上用高对比度红圈十字标出未命中的点击坐标，供 VLM 下一帧肉眼校准。"""
-        from PIL import ImageDraw
-
-        try:
-            with Image.open(io.BytesIO(jpeg_bytes)) as opened:
-                canvas = opened.convert("RGB")
-            draw = ImageDraw.Draw(canvas)
-            w, h = canvas.size
-            cx = max(0, min(w - 1, int(x)))
-            cy = max(0, min(h - 1, int(y)))
-            r = 14
-            draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 255, 255), width=6)
-            draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 20, 20), width=3)
-            draw.line((cx - 22, cy, cx + 22, cy), fill=(255, 20, 20), width=3)
-            draw.line((cx, cy - 22, cx, cy + 22), fill=(255, 20, 20), width=3)
-            buf = io.BytesIO()
-            canvas.save(buf, format="JPEG", quality=82, optimize=True)
-            return buf.getvalue()
-        except OSError:
-            return jpeg_bytes
+        return _vision_annotate_missed_tap(jpeg_bytes, x, y)
 
     @staticmethod
     def _frame_mad(a: bytes, b: bytes) -> float:
@@ -370,16 +356,67 @@ class AdbDevice:
     def press_back(self) -> None:
         self.shell("input", "keyevent", "KEYCODE_BACK", timeout=10)
 
-    def clear_and_type(self, text: str, *, hide_keyboard: bool = False) -> None:
-        """清空当前聚焦输入框并输入纯 ASCII 文本；可选自动收起软键盘还原按钮位置。"""
-        # Ctrl+A 后删除，清理残留草稿
+    def _switch_to_ascii_ime(self) -> tuple[str | None, bool]:
+        """临时切到纯英文输入状态避免中文拼音吞掉 ASCII；返回 (原IME_ID, 是否Shift+Space切换了Gboard)。"""
         with contextlib.suppress(AdbError):
-            self.shell("input", "keycombination", "113", "29", timeout=8, check=False)
-            self.shell("input", "keyevent", "KEYCODE_DEL", timeout=8, check=False)
+            current = self.shell(
+                "settings", "get", "secure", "default_input_method", timeout=6, check=False
+            ).strip()
+            if current.startswith("com.android.inputmethod.latin"):
+                return None, False
+            imes = [
+                line.strip()
+                for line in self.shell("ime", "list", "-a", "-s", timeout=6, check=False).splitlines()
+                if line.strip()
+            ]
+            ascii_ime = next(
+                (ime for ime in imes if ime.startswith("com.android.inputmethod.latin")),
+                None,
+            )
+            if ascii_ime:
+                self.shell("ime", "enable", ascii_ime, timeout=6, check=False)
+                self.shell("ime", "set", ascii_ime, timeout=6, check=False)
+                time.sleep(0.2)
+                return current, False
+
+            # 若仅装了 Gboard，则在软键盘弹出且空格为窄“拼音”标签时发 Shift+Space 切英文 QWERTY
+            if "com.google.android.inputmethod.latin" in current and self.is_keyboard_visible():
+                raw_png = self.capture_raw_png()
+                if is_spacebar_narrow_cjk(raw_png):
+                    self.shell("input", "keycombination", "59", "62", timeout=6, check=False)
+                    time.sleep(0.25)
+                    return None, True
+        return None, False
+
+    def _restore_ime(self, state: tuple[str | None, bool]) -> None:
+        prev_ime, toggled_gboard = state
+        if prev_ime:
+            with contextlib.suppress(AdbError):
+                self.shell("ime", "set", prev_ime, timeout=6, check=False)
+        elif toggled_gboard:
+            with contextlib.suppress(AdbError):
+                self.shell("input", "keycombination", "59", "62", timeout=6, check=False)
+                time.sleep(0.15)
+
+    def clear_and_type(
+        self, text: str, *, hide_keyboard: bool = False, clear_existing: bool = True
+    ) -> None:
+        """向当前聚焦输入框录入纯 ASCII 文本；默认先清空草稿，clear_existing=False 时移至末尾追加以保留图片芯片。"""
+        with contextlib.suppress(AdbError):
+            if clear_existing:
+                self.shell("input", "keycombination", "113", "29", timeout=8, check=False)
+                self.shell("input", "keyevent", "KEYCODE_DEL", timeout=8, check=False)
+            else:
+                # 仅移至末尾而不选中删除，避免误删“图片1”等内联附件芯片
+                self.shell("input", "keyevent", "KEYCODE_MOVE_END", timeout=8, check=False)
         encoded = encode_adb_text(text)
         if not encoded:
             raise AdbError("待输入文本为空或不含可用 ASCII 字符")
-        self.shell("input", "text", encoded, timeout=15)
+        ime_state = self._switch_to_ascii_ime()
+        try:
+            self.shell("input", "text", encoded, timeout=15)
+        finally:
+            self._restore_ime(ime_state)
         if hide_keyboard:
             time.sleep(0.25)
             self.hide_keyboard_if_shown()

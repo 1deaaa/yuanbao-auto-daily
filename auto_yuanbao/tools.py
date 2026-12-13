@@ -1,4 +1,4 @@
-"""精简工具契约：固定 8 个工具，顺序永不改变以最大化提示词前缀缓存命中率。"""
+"""精简工具契约：运行期间工具顺序与 schema 逐字节固定以最大化提示词前缀缓存命中率。"""
 
 from __future__ import annotations
 
@@ -50,6 +50,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                 "duration_ms": {"type": "integer", "minimum": 80, "maximum": 8000},
                                 "seconds": {"type": "number", "minimum": 0.2, "maximum": 15},
                                 "text": {"type": "string", "maxLength": 200},
+                                "clear": {
+                                    "type": "boolean",
+                                    "description": "输入前是否整框清空；若框内已有'图片1'等附件芯片需追加文字应设为 false。",
+                                },
                             },
                             "required": ["op"],
                             "additionalProperties": False,
@@ -168,6 +172,23 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "reason": {"type": "string", "maxLength": 160},
                 },
                 "required": ["reason"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "zoom_in",
+            "description": "当目标按钮过小、文字密集或边界难以看清时调用：仅无损放大整屏全局坐标 (x, y) 周边区域并叠加更细全局标尺，不操作设备。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "note": {"type": "string", "maxLength": 60},
+                },
+                "required": ["x", "y"],
                 "additionalProperties": False,
             },
         },

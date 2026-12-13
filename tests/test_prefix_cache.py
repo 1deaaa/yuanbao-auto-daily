@@ -65,7 +65,8 @@ class TestPrefixCache(unittest.TestCase):
         fake_comp = _FakeCompletions(
             [
                 ("act", {"steps": [{"op": "tap", "x": 100, "y": 200}]}),
-                ("act", {"steps": [{"op": "tap", "x": 120, "y": 220}]}),
+                ("zoom_in", {"x": 135, "y": 715, "note": "zoom"}),
+                ("act", {"steps": [{"op": "tap", "x": 135, "y": 715}]}),
                 ("act", {"steps": [{"op": "swipe", "x1": 300, "y1": 700, "x2": 300, "y2": 200}]}),
             ]
         )
@@ -82,12 +83,15 @@ class TestPrefixCache(unittest.TestCase):
         _, _, cid2, _ = vlm.decide_next(f1, "状态2")
         vlm.record_tool_result(cid2, ToolResult(True, "ok2"))
 
-        # 换页第三帧应纯追加新截图，不改写前面的任何消息
-        _, _, cid3, _ = vlm.decide_next(f2, "状态3")
+        # 换页第三帧（或 ZoomCrop 新观测）应纯追加新截图，不改写前面的任何消息
+        f_zoom = _make_frame("zoom-crop")
+        _, _, cid3, _ = vlm.decide_next(f_zoom, "状态3-放大")
         vlm.record_tool_result(cid3, ToolResult(True, "ok3"))
+        _, _, cid4, _ = vlm.decide_next(f2, "状态4")
+        vlm.record_tool_result(cid4, ToolResult(True, "ok4"))
 
         reqs = fake_comp.captured_requests
-        self.assertEqual(len(reqs), 3)
+        self.assertEqual(len(reqs), 4)
 
         # 验证每次请求都是上一轮消息列表的严格前缀扩展
         for prev, curr in zip(reqs, reqs[1:], strict=False):
@@ -99,8 +103,9 @@ class TestPrefixCache(unittest.TestCase):
 
         # 验证第 2 轮同屏消息是纯文本（不含 image_url）
         self.assertIsInstance(reqs[1]["messages"][-1]["content"], str)
-        # 验证第 3 轮换页消息含新图
+        # 验证第 3 轮 ZoomCrop / 第 4 轮换页消息含新图
         self.assertIsInstance(reqs[2]["messages"][-1]["content"], list)
+        self.assertIsInstance(reqs[3]["messages"][-1]["content"], list)
 
     def test_trim_respects_page_boundary(self) -> None:
         fake_comp = _FakeCompletions(

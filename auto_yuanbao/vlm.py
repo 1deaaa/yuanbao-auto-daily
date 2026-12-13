@@ -1,7 +1,7 @@
 """VLM 客户端：严格单一追加前缀缓存、宽跨度淘汰、成本核算与网关退避。
 
 核心不变量（来自真实网关实测）：
-1. system 提示词与 8 个工具定义逐字节固定，永不按阶段裁剪；
+1. system 提示词与工具定义在单轮运行期间逐字节固定，永不按阶段裁剪；
 2. transcript 严格只追加不改写，换页只往末尾 append 新截图；
 3. 像素完全相同的连续帧不重发图片，仅追加短状态；
 4. 仅在上下文触及 TRIM_TRIGGER 时按整页边界一次性淘汰至 TRIM_TARGET（H/T=3.6）。
@@ -177,8 +177,8 @@ class VlmClient:
         self._last_image_sha = frame.image_sha256
         self._page_starts.append(len(self.transcript))
         header = (
-            f"当前截图分辨率：{frame.image_width}x{frame.image_height}"
-            f"（直接输出该图原始像素坐标；前台={frame.foreground_package or '未知'}）\n"
+            f"整屏全局分辨率：{frame.image_width}x{frame.image_height}"
+            f"（直接对照图中刻度标尺输出全局像素坐标；前台={frame.foreground_package or '未知'}）\n"
             f"{status_text}"
         )
         b64 = base64.b64encode(frame.jpeg_bytes).decode("ascii")

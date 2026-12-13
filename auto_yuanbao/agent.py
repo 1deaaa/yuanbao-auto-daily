@@ -20,6 +20,7 @@ from .guardrails import (
 )
 from .models import ScreenFrame, StepRecord, ToolResult, UsageSummary
 from .report import write_html_report
+from .vision import render_zoom_crop
 from .vlm import TransientVlmError, VlmClient, VlmError
 
 TRANSIENT_MAX_RETRIES = 6
@@ -55,6 +56,8 @@ class DailyAgent:
         self._gateway_down_since: float | None = None
         self._format_error_streak = 0
         self._last_tap_points: list[tuple[int, int]] = []
+        self._last_swipe_dir: str | None = None
+        self._pending_zoom_center: tuple[int, int] | None = None
         self._last_raw_jpeg: bytes | None = None
 
     def _phase_instruction(self, step: int) -> str:
@@ -80,6 +83,22 @@ class DailyAgent:
             hint += f" | 上次进度={self.state.last_summary[:80]}"
         return f"{goal}\n{hint}"
 
+    def _type_with_options(
+        self, text: str, *, clear_existing: bool, hide_keyboard: bool
+    ) -> None:
+        """向聚焦输入框录入文本，兼容仅实现基础签名的测试桩设备。"""
+        try:
+            self.device.clear_and_type(
+                text,
+                hide_keyboard=hide_keyboard,
+                clear_existing=clear_existing,
+            )
+        except TypeError:
+            try:
+                self.device.clear_and_type(text, hide_keyboard=hide_keyboard)
+            except TypeError:
+                self.device.clear_and_type(text)
+
     def _execute_act(
         self, args: dict[str, Any], frame: ScreenFrame
     ) -> tuple[ToolResult, list[tuple[int, int, str]]]:
@@ -90,6 +109,8 @@ class DailyAgent:
 
         markers: list[tuple[int, int, str]] = []
         executed_notes: list[str] = []
+        kb_fn = getattr(self.device, "is_keyboard_visible", None)
+        was_keyboard_shown = bool(kb_fn()) if callable(kb_fn) else False
 
         for idx, item in enumerate(raw_steps[:5], start=1):
             if not isinstance(item, dict):
@@ -119,6 +140,7 @@ class DailyAgent:
                 direction = str(item.get("direction", "")).strip().lower()
                 w, h = frame.image_width, frame.image_height
                 if direction in {"up", "down", "left", "right"}:
+                    swipe_dir = direction
                     if direction == "up":
                         x1, y1, x2, y2 = w // 2, round(h * 0.78), w // 2, round(h * 0.24)
                     elif direction == "down":
@@ -132,16 +154,19 @@ class DailyAgent:
                     x1 = int(item.get("x1", item.get("x", w // 2)))
                     x2 = int(item.get("x2", x1))
                     y1, y2 = int(item["y1"]), int(item["y2"])
+                    swipe_dir = "up" if y2 < y1 else ("down" if y2 > y1 else "horizontal")
                 elif "x1" in item and "x2" in item:
                     y1 = int(item.get("y1", item.get("y", h // 2)))
                     y2 = int(item.get("y2", y1))
                     x1, x2 = int(item["x1"]), int(item["x2"])
+                    swipe_dir = "left" if x2 < x1 else ("right" if x2 > x1 else "horizontal")
                 else:
                     # 缺省滑动默认向下浏览（手指上滑）
+                    swipe_dir = "up"
                     x1, y1, x2, y2 = w // 2, round(h * 0.78), w // 2, round(h * 0.24)
                 dx1, dy1 = frame.to_device_xy(x1, y1)
                 dx2, dy2 = frame.to_device_xy(x2, y2)
-                markers.append((x1, y1, "swipe"))
+                markers.append((x1, y1, f"swipe:{swipe_dir}"))
                 self.device.swipe(dx1, dy1, dx2, dy2, duration_ms=dur)
                 executed_notes.append(f"swipe({x1},{y1}->{x2},{y2})")
                 time.sleep(0.45)
@@ -159,10 +184,12 @@ class DailyAgent:
                     isinstance(nxt, dict) and nxt.get("op") == "tap"
                     for nxt in raw_steps[idx:5]
                 )
-                try:
-                    self.device.clear_and_type(prompt, hide_keyboard=has_following_tap)
-                except TypeError:
-                    self.device.clear_and_type(prompt)
+                clear_existing = bool(item.get("clear", True))
+                self._type_with_options(
+                    prompt,
+                    clear_existing=clear_existing,
+                    hide_keyboard=has_following_tap and not was_keyboard_shown,
+                )
                 executed_notes.append("type_short_prompt")
                 time.sleep(0.3)
             elif op == "type_text":
@@ -181,10 +208,12 @@ class DailyAgent:
                     isinstance(nxt, dict) and nxt.get("op") == "tap"
                     for nxt in raw_steps[idx:5]
                 )
-                try:
-                    self.device.clear_and_type(text, hide_keyboard=has_following_tap)
-                except TypeError:
-                    self.device.clear_and_type(text)
+                clear_existing = bool(item.get("clear", True))
+                self._type_with_options(
+                    text,
+                    clear_existing=clear_existing,
+                    hide_keyboard=has_following_tap and not was_keyboard_shown,
+                )
                 executed_notes.append(f"type_text(len={len(text)})")
                 time.sleep(0.3)
             else:
@@ -322,6 +351,23 @@ class DailyAgent:
             reason = str(args.get("reason", "需要人工介入")).strip()
             return ToolResult(False, f"需要人工处理：{reason}"), [], "need_human"
 
+        if name == "zoom_in":
+            if "x" not in args or "y" not in args:
+                return ToolResult(False, "zoom_in 缺少坐标 x/y"), [], None
+            ix = max(0, min(frame.image_width - 1, int(args["x"])))
+            iy = max(0, min(frame.image_height - 1, int(args["y"])))
+            note = str(args.get("note", "")).strip()
+            self._pending_zoom_center = (ix, iy)
+            desc = f"（{note}）" if note else ""
+            return (
+                ToolResult(
+                    True,
+                    f"已安排局部无损放大 ({ix},{iy}){desc}；请直接读取下张放大图上的全局刻度完成操作",
+                ),
+                [(ix, iy, "zoom")],
+                None,
+            )
+
         if name == "finish":
             check = self.guardrails.check_finish_allowed()
             if check is not None:
@@ -332,6 +378,61 @@ class DailyAgent:
             return ToolResult(True, summary), [], "finish"
 
         return ToolResult(False, f"未知工具：{name}"), [], None
+
+    def _prepare_observation_frame(
+        self, frame: ScreenFrame, raw_jpeg: bytes, status_text: str
+    ) -> tuple[ScreenFrame, str]:
+        """按优先级构造发给 VLM 的观测帧：主动 ZoomCrop / 未命中自动放大标注 / 滑动边界告警。"""
+        if self._pending_zoom_center is not None:
+            zx, zy = self._pending_zoom_center
+            self._pending_zoom_center = None
+            zoom_jpeg, (gx0, gy0, gx1, gy1) = render_zoom_crop(frame, zx, zy)
+            return (
+                replace(
+                    frame,
+                    jpeg_bytes=zoom_jpeg,
+                    image_sha256=hashlib.sha256(zoom_jpeg).hexdigest(),
+                ),
+                status_text
+                + f"\n🔍 【局部无损放大】当前展示整屏 x=[{gx0}..{gx1}]、y=[{gy0}..{gy1}] 区域；"
+                "图中刻度与四边数字均为整屏全局坐标，请直接读标尺点击，勿按局部图像素换算！",
+            )
+
+        if (
+            self._last_tap_points
+            and self._last_raw_jpeg is not None
+            and AdbDevice.frame_diff_mad(self._last_raw_jpeg, raw_jpeg) < 1.5
+        ):
+            focus_x, focus_y = self._last_tap_points[-1]
+            zoom_jpeg, (gx0, gy0, gx1, gy1) = render_zoom_crop(
+                frame, focus_x, focus_y, missed_points=self._last_tap_points[:3]
+            )
+            pts_desc = "、".join(f"({mx},{my})" for mx, my in self._last_tap_points[:3])
+            return (
+                replace(
+                    frame,
+                    jpeg_bytes=zoom_jpeg,
+                    image_sha256=hashlib.sha256(zoom_jpeg).hexdigest(),
+                ),
+                status_text
+                + f"\n⚠️ 上次点击 {pts_desc} 后画面几乎无变化（可能点偏），"
+                f"已自动局部无损放大落点周边 x=[{gx0}..{gx1}]、y=[{gy0}..{gy1}] 并用红色圆圈十字标出刚才的实际落点；"
+                "请先核对目标是否已变为灰色“已使用”/“已完成”（若是则说明上次点击已生效，直接推进下一步勿重按），否则对照图中全局刻度修正坐标后再点！",
+            )
+
+        if (
+            self._last_swipe_dir
+            and self._last_raw_jpeg is not None
+            and AdbDevice.frame_diff_mad(self._last_raw_jpeg, raw_jpeg) < 1.5
+        ):
+            return (
+                frame,
+                status_text
+                + f"\n⚠️ 上次滑动（{self._last_swipe_dir}）后画面几乎无变化，说明已到达页面边界，"
+                "严禁继续同方向空滑！请停留在当前区域检查可做任务或反向滑动。",
+            )
+
+        return frame, status_text
 
     def run(self) -> RunOutcome:
         """驱动完整每日任务主循环。"""
@@ -387,28 +488,9 @@ class DailyAgent:
 
                 raw_jpeg = frame.jpeg_bytes
                 status_text = self._phase_instruction(step)
-
-                # 视觉自纠闭环：上次含 tap 的 act 执行后若画面几乎无变化（MAD < 1.5），
-                # 在本帧上用红圈十字标出刚才的实际落点，让 VLM 肉眼直接校准偏移。
-                frame_for_vlm = frame
-                if (
-                    self._last_tap_points
-                    and self._last_raw_jpeg is not None
-                    and AdbDevice.frame_diff_mad(self._last_raw_jpeg, raw_jpeg) < 1.5
-                ):
-                    marked_jpeg = raw_jpeg
-                    for mx, my in self._last_tap_points[:3]:
-                        marked_jpeg = AdbDevice.annotate_missed_tap(marked_jpeg, mx, my)
-                    pts_desc = "、".join(f"({mx},{my})" for mx, my in self._last_tap_points[:3])
-                    frame_for_vlm = replace(
-                        frame,
-                        jpeg_bytes=marked_jpeg,
-                        image_sha256=hashlib.sha256(marked_jpeg).hexdigest(),
-                    )
-                    status_text += (
-                        f"\n⚠️ 上次点击 {pts_desc} 后画面几乎无变化（可能点偏），"
-                        "已用红色圆圈十字在本图上标出刚才的实际落点，请对照目标按钮修正坐标后再点！"
-                    )
+                frame_for_vlm, status_text = self._prepare_observation_frame(
+                    frame, raw_jpeg, status_text
+                )
 
                 try:
                     name, args, call_id, usage = self.vlm.decide_next(frame_for_vlm, status_text)
@@ -451,13 +533,26 @@ class DailyAgent:
                     markers = []
                     terminal = None
 
-                # 记录本轮所有 tap 落点，供下一帧判断是否触发视觉红圈自纠
+                # 记录本轮 tap / swipe 意图，供下一帧判断是否触发 ZoomClick 自纠或滑动边界提醒
+                # 注意：含文本录入+发送的连招经常由新气泡原位覆盖旧“ok”对话（MAD<1.5 属正常成功），不触发点偏放大误报
                 self._last_raw_jpeg = raw_jpeg
                 tap_pts = [(x, y) for x, y, kind in markers if kind == "tap"]
-                if name == "act" and result.ok and tap_pts:
+                has_typing = name == "act" and any(
+                    isinstance(s, dict) and s.get("op") in {"type_short_prompt", "type_text"}
+                    for s in (args.get("steps") or [])
+                )
+                swipe_dirs = [
+                    kind.split(":", 1)[1] for _, _, kind in markers if kind.startswith("swipe")
+                ]
+                if name == "act" and result.ok and tap_pts and not has_typing:
                     self._last_tap_points = tap_pts
+                    self._last_swipe_dir = None
+                elif name == "act" and result.ok and swipe_dirs and not has_typing:
+                    self._last_tap_points = []
+                    self._last_swipe_dir = swipe_dirs[-1]
                 else:
                     self._last_tap_points = []
+                    self._last_swipe_dir = None
 
                 self.vlm.record_tool_result(call_id, result)
                 elapsed = time.monotonic() - step_t0

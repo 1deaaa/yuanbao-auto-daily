@@ -8,7 +8,7 @@ from typing import Any
 
 @dataclass(frozen=True)
 class ScreenFrame:
-    """一次设备屏幕观测（不含无障碍树，仅包含缩放图与轻量前台信息）。"""
+    """一次设备屏幕观测（不含无障碍树，仅包含带坐标标尺缩放图与轻量前台信息）。"""
 
     jpeg_bytes: bytes
     image_width: int
@@ -19,6 +19,7 @@ class ScreenFrame:
     foreground_package: str
     foreground_activity: str
     captured_at: float
+    raw_png: bytes = field(default=b"", repr=False, compare=False)
 
     def to_device_xy(self, x: int, y: int) -> tuple[int, int]:
         """把发给 VLM 的缩放图像素坐标还原为设备物理像素坐标。"""

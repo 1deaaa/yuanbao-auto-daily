@@ -12,6 +12,7 @@ from PIL import Image
 
 from auto_yuanbao.agent import DailyAgent
 from auto_yuanbao.config import EXIT_MANUAL_ACTION, EXIT_OK, PROJECT_ROOT, TARGET_PACKAGE, Config
+from auto_yuanbao.guardrails import DailyState
 from auto_yuanbao.models import ScreenFrame, ToolResult, UsageRecord, UsageSummary
 
 
@@ -345,6 +346,76 @@ class TestAgentFlow(unittest.TestCase):
             self.assertEqual(len(seen_statuses), 2)
             self.assertNotIn("可能点偏", seen_statuses[1])
             self.assertEqual(seen_shas[0], seen_shas[1])
+
+    def test_hidden_keyboard_batch_hides_only_for_bottom_tap_target(self) -> None:
+        """截屏时软键盘未展开：若后续 tap 在键盘上方(如y=420)应保持键盘展开，若在底部原位(y=700)则收起键盘。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            recorded: list[bool] = []
+
+            class _HiddenKbdDevice(_FakeDevice):
+                def is_keyboard_visible(self) -> bool:
+                    return False
+
+                def clear_and_type(
+                    self,
+                    text: str,
+                    *,
+                    hide_keyboard: bool = False,
+                    clear_existing: bool = True,
+                ) -> None:
+                    recorded.append(hide_keyboard)
+
+            dev = _HiddenKbdDevice()
+            vlm = _FakeVlm(
+                [
+                    (
+                        "act",
+                        {
+                            "steps": [
+                                {"op": "tap", "x": 220, "y": 695},
+                                {"op": "type_short_prompt"},
+                                {"op": "tap", "x": 472, "y": 420},
+                            ]
+                        },
+                    ),
+                    (
+                        "act",
+                        {
+                            "steps": [
+                                {"op": "tap", "x": 220, "y": 695},
+                                {"op": "type_short_prompt"},
+                                {"op": "tap", "x": 472, "y": 700},
+                            ]
+                        },
+                    ),
+                    ("need_human", {"reason": "done"}),
+                ]
+            )
+            DailyAgent(cfg, dev, vlm).run()
+            self.assertEqual(recorded, [False, True])
+
+    def test_mark_phase_exchange_blocks_incomplete_summary_in_agent(self) -> None:
+        """代理在摘要中仍汇报未满次非邀请任务时，mark_phase(exchange) 必须被拒绝且状态不切换。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = self._config(tmp)
+            dev = _FakeDevice()
+            vlm = _FakeVlm(
+                [
+                    (
+                        "mark_phase",
+                        {
+                            "next_phase": "exchange",
+                            "summary": "趣问3/3、写作3/3、做同款2/3并已提交",
+                        },
+                    ),
+                    ("need_human", {"reason": "stop"}),
+                ]
+            )
+            DailyAgent(cfg, dev, vlm).run()
+            st = DailyState.load(cfg.state_path, cfg.timezone_name)
+            self.assertFalse(st.tasks_done)
+            self.assertEqual(st.phase, "tasks")
 
 
 if __name__ == "__main__":

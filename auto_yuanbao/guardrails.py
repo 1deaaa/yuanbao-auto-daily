@@ -115,6 +115,26 @@ def validate_redeem_request(
     return None
 
 
+def validate_exchange_transition(summary: str) -> ToolResult | None:
+    """校验进入兑换阶段前的任务摘要；若自身仍汇报未满次每日任务（邀请除外），拒绝切换阶段。"""
+    text = (summary or "").strip()
+    if not text:
+        return None
+    for match in re.finditer(r"(?<![\d/])(\d+)\s*/\s*(\d+)(?![\d/])", text):
+        done, total = int(match.group(1)), int(match.group(2))
+        if not (0 <= done < total <= 10):
+            continue
+        prefix = text[max(0, match.start() - 16) : match.start()]
+        clause = re.split(r"[，,、；;：:\n]", prefix)[-1]
+        if "邀" in clause:
+            continue
+        return ToolResult(
+            False,
+            f"禁止切入兑换阶段：摘要中仍存在未满次任务进度（{match.group(0)}）。请先返回福利页补齐全部非邀请类任务至满次后，再调用 mark_phase(next_phase='exchange')",
+        )
+    return None
+
+
 @dataclass
 class DailyState:
     """极简当日进度文件，仅用于跨重启续跑，不存旧版复杂字段。"""

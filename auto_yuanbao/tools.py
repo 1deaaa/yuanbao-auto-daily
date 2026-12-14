@@ -11,7 +11,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "name": "act",
             "description": (
                 "在设备上执行 1~5 个原子交互步骤。页面确定时可批量合并（如 [tap(输入框), type_short_prompt, tap(发送)]，"
-                "输入后程序会自动收起软键盘使底部发送按钮保持原位；或 [tap(菜单), sleep(1.0), tap(福利中心)] 一步回福利页）。"
+                "输入后若后续点击底部原位（y>=0.68h）程序会自动收起软键盘，若点键盘上方（y<0.68h）则保持展开；或 [tap(菜单), sleep(1.0), tap(福利中心)] 一步回福利页）。"
                 "滑动推荐直接用 {\"op\":\"swipe\",\"direction\":\"up\"}（up=看下方，down=回顶部）。坐标均为当前截图原始像素。"
             ),
             "parameters": {
@@ -49,7 +49,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                                 },
                                 "duration_ms": {"type": "integer", "minimum": 80, "maximum": 8000},
                                 "seconds": {"type": "number", "minimum": 0.2, "maximum": 15},
-                                "text": {"type": "string", "maxLength": 200},
+                                "text": {
+                                    "type": "string",
+                                    "maxLength": 200,
+                                    "description": "仅支持 ASCII 英文或数字；测试问答/写作严禁传中文，请直接改用 op='type_short_prompt'。",
+                                },
                                 "clear": {
                                     "type": "boolean",
                                     "description": "输入前是否整框清空；若框内已有'图片1'等附件芯片需追加文字应设为 false。",

@@ -11,6 +11,7 @@ from auto_yuanbao.guardrails import (
     DailyState,
     Guardrails,
     is_package_allowed,
+    validate_exchange_transition,
     validate_redeem_request,
 )
 from auto_yuanbao.models import UsageRecord, UsageSummary
@@ -102,6 +103,21 @@ class TestGuardrails(unittest.TestCase):
             usage = UsageSummary()
             usage.add(UsageRecord(prompt_tokens=500, cached_tokens=0, completion_tokens=200))
             self.assertIsNotNone(g.check_budget(1, usage))
+
+    def test_validate_exchange_transition(self) -> None:
+        # 全部满次或日期/步骤不误报
+        self.assertIsNone(
+            validate_exchange_transition(
+                "2026/12/15 福利任务全部完成：每日问、趣问3/3、写作3/3、拍题3/3、P图3/3、做同款3/3（除邀请好友0/5外）"
+            )
+        )
+        # 若摘要明确汇报非邀请项未满次（如做同款2/3），必须拦截
+        blocked = validate_exchange_transition(
+            "福利任务基本完成：每日问、写作3/3、做同款2/3并已提交第3次；积分32700"
+        )
+        self.assertIsNotNone(blocked)
+        self.assertFalse(blocked.ok)
+        self.assertIn("2/3", blocked.message)
 
 
 if __name__ == "__main__":

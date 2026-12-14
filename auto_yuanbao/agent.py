@@ -16,6 +16,7 @@ from .guardrails import (
     DailyState,
     Guardrails,
     is_package_allowed,
+    validate_exchange_transition,
     validate_redeem_request,
 )
 from .models import ScreenFrame, StepRecord, ToolResult, UsageSummary
@@ -24,6 +25,29 @@ from .vision import render_zoom_crop
 from .vlm import TransientVlmError, VlmClient, VlmError
 
 TRANSIENT_MAX_RETRIES = 6
+
+
+def _should_hide_keyboard_after_typing(
+    raw_steps: list[Any],
+    current_idx: int,
+    was_keyboard_shown: bool,
+    image_height: int,
+) -> bool:
+    """根据后续首个 tap 的纵坐标决定输入后是否收起软键盘，避免底部或键盘上方发送按钮落空。"""
+    if was_keyboard_shown:
+        return False
+    next_tap = next(
+        (nxt for nxt in raw_steps[current_idx:5] if isinstance(nxt, dict) and nxt.get("op") == "tap"),
+        None,
+    )
+    if next_tap is None:
+        return False
+    try:
+        next_y = int(next_tap["y"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    # 后续点击落在底部区域（>= 0.68*h）说明模型按收起键盘后坐标点击；落在键盘上方则保持键盘展开
+    return next_y >= round(image_height * 0.68)
 
 
 @dataclass
@@ -178,43 +202,33 @@ class DailyAgent:
                 sec = max(0.2, min(15.0, float(item.get("seconds", 1.5))))
                 time.sleep(sec)
                 executed_notes.append(f"sleep({sec:.1f}s)")
-            elif op == "type_short_prompt":
-                prompt = generate_connectivity_prompt()
-                has_following_tap = any(
-                    isinstance(nxt, dict) and nxt.get("op") == "tap"
-                    for nxt in raw_steps[idx:5]
-                )
+            elif op in {"type_short_prompt", "type_text"}:
+                if op == "type_short_prompt":
+                    text = generate_connectivity_prompt()
+                    note = "type_short_prompt"
+                else:
+                    text = str(item.get("text", "")).strip()
+                    if not text:
+                        return ToolResult(False, f"第 {idx} 步 type_text 内容为空"), markers
+                    if not any(32 < ord(ch) < 127 for ch in text):
+                        return (
+                            ToolResult(
+                                False,
+                                "type_text 仅支持英文/数字；发送测试文本请直接改用 op='type_short_prompt'",
+                            ),
+                            markers,
+                        )
+                    note = f"type_text(len={len(text)})"
                 clear_existing = bool(item.get("clear", True))
-                self._type_with_options(
-                    prompt,
-                    clear_existing=clear_existing,
-                    hide_keyboard=has_following_tap and not was_keyboard_shown,
+                hide_keyboard = _should_hide_keyboard_after_typing(
+                    raw_steps, idx, was_keyboard_shown, frame.image_height
                 )
-                executed_notes.append("type_short_prompt")
-                time.sleep(0.3)
-            elif op == "type_text":
-                text = str(item.get("text", "")).strip()
-                if not text:
-                    return ToolResult(False, f"第 {idx} 步 type_text 内容为空"), markers
-                if not any(32 < ord(ch) < 127 for ch in text):
-                    return (
-                        ToolResult(
-                            False,
-                            "type_text 仅支持英文/数字；发送测试文本请直接改用 op='type_short_prompt'",
-                        ),
-                        markers,
-                    )
-                has_following_tap = any(
-                    isinstance(nxt, dict) and nxt.get("op") == "tap"
-                    for nxt in raw_steps[idx:5]
-                )
-                clear_existing = bool(item.get("clear", True))
                 self._type_with_options(
                     text,
                     clear_existing=clear_existing,
-                    hide_keyboard=has_following_tap and not was_keyboard_shown,
+                    hide_keyboard=hide_keyboard,
                 )
-                executed_notes.append(f"type_text(len={len(text)})")
+                executed_notes.append(note)
                 time.sleep(0.3)
             else:
                 return ToolResult(False, f"不支持的动作 op={op}"), markers
@@ -289,6 +303,9 @@ class DailyAgent:
             next_phase = str(args.get("next_phase", "")).strip()
             summary = str(args.get("summary", "")).strip()
             if next_phase == "exchange":
+                guard = validate_exchange_transition(summary)
+                if guard is not None:
+                    return guard, [], None
                 self.state.tasks_done = True
                 self.state.phase = "exchange"
                 self.state.last_summary = summary

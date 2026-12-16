@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from auto_yuanbao.config import PROJECT_ROOT, TARGET_PACKAGE, Config
+from auto_yuanbao.config import DEFAULT_PROMPT_PATH, TARGET_PACKAGE, Config
 from auto_yuanbao.guardrails import (
     DailyState,
     Guardrails,
@@ -72,7 +72,7 @@ class TestGuardrails(unittest.TestCase):
                 model_id="m",
                 base_url="http://localhost/v1",
                 api_key="k",
-                prompt_path=PROJECT_ROOT / "prompts" / "system.md",
+                prompt_path=DEFAULT_PROMPT_PATH,
                 state_dir=Path(tmp),
                 max_steps=10,
                 max_cost_units=1000.0,

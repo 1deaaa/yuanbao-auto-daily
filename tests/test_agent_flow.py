@@ -11,7 +11,13 @@ from pathlib import Path
 from PIL import Image
 
 from auto_yuanbao.agent import DailyAgent
-from auto_yuanbao.config import EXIT_MANUAL_ACTION, EXIT_OK, PROJECT_ROOT, TARGET_PACKAGE, Config
+from auto_yuanbao.config import (
+    DEFAULT_PROMPT_PATH,
+    EXIT_MANUAL_ACTION,
+    EXIT_OK,
+    TARGET_PACKAGE,
+    Config,
+)
 from auto_yuanbao.guardrails import DailyState
 from auto_yuanbao.models import ScreenFrame, ToolResult, UsageRecord, UsageSummary
 
@@ -100,7 +106,7 @@ class TestAgentFlow(unittest.TestCase):
             model_id="test",
             base_url="http://localhost/v1",
             api_key="k",
-            prompt_path=PROJECT_ROOT / "prompts" / "system.md",
+            prompt_path=DEFAULT_PROMPT_PATH,
             state_dir=Path(tmp) / "state",
             report_dir=Path(tmp) / "reports",
         )

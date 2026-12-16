@@ -9,7 +9,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,10 +41,14 @@ DEFAULT_INSTANCE_ENVS = (
     PROJECT_ROOT / ".env.inst1",
     PROJECT_ROOT / ".env.inst2",
 )
+DEFAULT_DEPLOY_SYSTEMD_DIR = PROJECT_ROOT / "deploy" / "systemd"
 DEFAULT_SYSTEMD_USER_DIR = Path.home() / ".config" / "systemd" / "user"
+TIMER_UNIT_NAME = "yuanbao-daily.timer"
+SERVICE_UNIT_NAME = "yuanbao-daily.service"
 
 _KEY_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_ONCALENDAR_TIME_RE = re.compile(r"^OnCalendar=.*?(\d{2}:\d{2}):\d{2}", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -67,6 +73,63 @@ class ModelProbeResult:
     models: tuple[str, ...]
     effective_base_url: str
     probe_url: str
+
+
+@dataclass(frozen=True)
+class TimerStatus:
+    """API 自动定时模式（systemd timer/service）的实时运行状态。"""
+
+    installed: bool
+    timer_enabled: bool
+    timer_active: bool
+    service_active: bool
+    service_result: str
+    daily_run_time: str
+    next_trigger: str = ""
+
+    @property
+    def summary_text(self) -> str:
+        if self.service_active:
+            return f"API 定时模式：后台任务运行中（每日 {self.daily_run_time}）"
+        if self.timer_enabled and self.timer_active:
+            return f"API 定时模式：已开启（每日 {self.daily_run_time} 自动执行，开机自启）"
+        if self.timer_enabled:
+            return f"API 定时模式：已设开机自启但定时器未激活（每日 {self.daily_run_time}）"
+        return "API 定时模式：已关闭（可由 Codex/Antigravity/OpenCode Agents 模式接管）"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "installed": self.installed,
+            "timer_enabled": self.timer_enabled,
+            "timer_active": self.timer_active,
+            "service_active": self.service_active,
+            "service_result": self.service_result,
+            "daily_run_time": self.daily_run_time,
+            "next_trigger": self.next_trigger,
+            "summary": self.summary_text,
+        }
+
+
+SystemctlRunner = Callable[[list[str]], subprocess.CompletedProcess[str]]
+
+
+def _default_systemctl_runner(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["systemctl", "--user", *args],
+        capture_output=True,
+        text=True,
+        timeout=12,
+        check=False,
+    )
+
+
+def _parse_show_props(stdout: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for line in stdout.splitlines():
+        if "=" in line:
+            key, val = line.split("=", 1)
+            props[key.strip()] = val.strip()
+    return props
 
 
 def normalize_base_url(raw: str) -> str:
@@ -285,12 +348,23 @@ def sync_systemd_units(
     settings: AppSettings,
     *,
     systemd_user_dir: Path = DEFAULT_SYSTEMD_USER_DIR,
+    deploy_systemd_dir: Path | None = None,
     reload_daemon: bool = True,
+    ctl_runner: SystemctlRunner = _default_systemctl_runner,
 ) -> list[str]:
-    """将定时时间与宿主机安全资源上限同步到用户级 systemd 单元。"""
+    """将定时时间与宿主机安全资源上限同步到用户级 systemd 单元（缺失时可从模板安装）。"""
     notes: list[str] = []
-    timer_path = systemd_user_dir / "yuanbao-daily.timer"
-    service_path = systemd_user_dir / "yuanbao-daily.service"
+    systemd_user_dir.mkdir(parents=True, exist_ok=True)
+    timer_path = systemd_user_dir / TIMER_UNIT_NAME
+    service_path = systemd_user_dir / SERVICE_UNIT_NAME
+
+    if deploy_systemd_dir is not None and deploy_systemd_dir.is_dir():
+        for unit_name in (SERVICE_UNIT_NAME, TIMER_UNIT_NAME):
+            src = deploy_systemd_dir / unit_name
+            dst = systemd_user_dir / unit_name
+            if not dst.is_file() and src.is_file():
+                shutil.copy2(src, dst)
+                notes.append(f"已安装 systemd 单元：{unit_name}")
 
     if timer_path.is_file():
         timer_text = timer_path.read_text(encoding="utf-8")
@@ -318,13 +392,117 @@ def sync_systemd_units(
             notes.append(f"已同步 systemd 资源上限（MemoryMax={mem_max_mb}M, CPUQuota={cpu_quota}%）")
 
     if reload_daemon and notes:
-        subprocess.run(
-            ["systemctl", "--user", "daemon-reload"],
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
+        ctl_runner(["daemon-reload"])
     return notes
+
+
+def get_api_timer_status(
+    *,
+    shared_path: Path = DEFAULT_SHARED_ENV,
+    instance_paths: tuple[Path, ...] = DEFAULT_INSTANCE_ENVS,
+    systemd_user_dir: Path = DEFAULT_SYSTEMD_USER_DIR,
+    ctl_runner: SystemctlRunner = _default_systemctl_runner,
+) -> TimerStatus:
+    """查询 API 自动定时模式（systemd timer/service）的启用与激活状态。"""
+    timer_path = systemd_user_dir / TIMER_UNIT_NAME
+    service_path = systemd_user_dir / SERVICE_UNIT_NAME
+    installed = timer_path.is_file() and service_path.is_file()
+
+    run_time = load_settings(shared_path, instance_paths).daily_run_time
+    if timer_path.is_file():
+        match = _ONCALENDAR_TIME_RE.search(timer_path.read_text(encoding="utf-8", errors="ignore"))
+        if match:
+            run_time = match.group(1)
+
+    t_proc = ctl_runner(
+        [
+            "show",
+            TIMER_UNIT_NAME,
+            "-p",
+            "UnitFileState",
+            "-p",
+            "ActiveState",
+            "-p",
+            "NextElapseUSecRealtime",
+        ]
+    )
+    t_props = _parse_show_props(t_proc.stdout) if t_proc.returncode == 0 else {}
+    s_proc = ctl_runner(
+        ["show", SERVICE_UNIT_NAME, "-p", "ActiveState", "-p", "Result"]
+    )
+    s_props = _parse_show_props(s_proc.stdout) if s_proc.returncode == 0 else {}
+
+    unit_state = t_props.get("UnitFileState", "")
+    timer_enabled = unit_state in {"enabled", "enabled-runtime", "static"}
+    timer_active = t_props.get("ActiveState", "") in {"active", "activating", "waiting", "elapsed"}
+    service_active = s_props.get("ActiveState", "") in {"active", "activating"}
+    next_trigger = t_props.get("NextElapseUSecRealtime", "")
+    if next_trigger in {"n/a", "0", ""}:
+        next_trigger = ""
+
+    return TimerStatus(
+        installed=installed,
+        timer_enabled=timer_enabled,
+        timer_active=timer_active,
+        service_active=service_active,
+        service_result=s_props.get("Result", ""),
+        daily_run_time=run_time,
+        next_trigger=next_trigger,
+    )
+
+
+def set_api_timer_enabled(
+    enabled: bool,
+    *,
+    stop_running_service: bool = False,
+    shared_path: Path = DEFAULT_SHARED_ENV,
+    instance_paths: tuple[Path, ...] = DEFAULT_INSTANCE_ENVS,
+    systemd_user_dir: Path = DEFAULT_SYSTEMD_USER_DIR,
+    deploy_systemd_dir: Path = DEFAULT_DEPLOY_SYSTEMD_DIR,
+    ctl_runner: SystemctlRunner = _default_systemctl_runner,
+) -> tuple[TimerStatus, list[str]]:
+    """一键开启或关闭 API 自动定时模式（systemd timer 及可选正在运行的后台服务）。"""
+    notes: list[str] = []
+    settings = load_settings(shared_path, instance_paths)
+
+    if enabled:
+        notes.extend(
+            sync_systemd_units(
+                settings,
+                systemd_user_dir=systemd_user_dir,
+                deploy_systemd_dir=deploy_systemd_dir,
+                reload_daemon=False,
+                ctl_runner=ctl_runner,
+            )
+        )
+        ctl_runner(["daemon-reload"])
+        ctl_runner(["reset-failed", SERVICE_UNIT_NAME, TIMER_UNIT_NAME])
+        proc = ctl_runner(["enable", "--now", TIMER_UNIT_NAME])
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip() or f"rc={proc.returncode}"
+            raise RuntimeError(f"启用 API 定时模式失败：{err}")
+        notes.append(f"已开启每日 {settings.daily_run_time} 自动定时模式并设开机自启")
+    else:
+        proc = ctl_runner(["disable", "--now", TIMER_UNIT_NAME])
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            # 若单元尚未安装或本来未启用，不应阻断停用操作
+            if "No such file" not in err and "not loaded" not in err:
+                raise RuntimeError(f"关闭 API 定时模式失败：{err or f'rc={proc.returncode}'}")
+        notes.append("已关闭 API 自动定时模式（取消每日触发与开机自启）")
+        if stop_running_service:
+            s_proc = ctl_runner(["stop", SERVICE_UNIT_NAME])
+            if s_proc.returncode == 0:
+                notes.append("已停止后台运行中的 yuanbao-daily.service")
+        ctl_runner(["reset-failed", SERVICE_UNIT_NAME, TIMER_UNIT_NAME])
+
+    status = get_api_timer_status(
+        shared_path=shared_path,
+        instance_paths=instance_paths,
+        systemd_user_dir=systemd_user_dir,
+        ctl_runner=ctl_runner,
+    )
+    return status, notes
 
 
 def save_settings(

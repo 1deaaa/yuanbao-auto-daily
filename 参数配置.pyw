@@ -32,9 +32,12 @@ from auto_yuanbao.settings_store import (  # noqa: E402
     REASONING_EFFORT_CHOICES,
     AppSettings,
     ModelProbeResult,
+    TimerStatus,
+    get_api_timer_status,
     load_settings,
     probe_models,
     save_settings,
+    set_api_timer_enabled,
 )
 
 _FONT = "Microsoft YaHei"
@@ -61,10 +64,10 @@ class SettingsApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("auto-yuanbao 参数配置")
-        self.geometry("740x790")
-        self.minsize(660, 700)
+        self.geometry("760x860")
+        self.minsize(680, 760)
         self.columnconfigure(0, weight=1)
-        self.rowconfigure(2, weight=1)
+        self.rowconfigure(3, weight=1)
 
         self._f_title = ctk.CTkFont(family=_FONT, size=18, weight="bold")
         self._f_label = ctk.CTkFont(family=_FONT, size=13, weight="bold")
@@ -83,6 +86,7 @@ class SettingsApp(ctk.CTk):
         self.run_time_var = ctk.StringVar(value=self.settings.daily_run_time)
 
         self._build_header()
+        self._build_timer_mode_card()
         self._build_endpoint_card()
         self._build_models_card()
         self._build_runtime_card()
@@ -90,6 +94,7 @@ class SettingsApp(ctk.CTk):
 
         self.filter_var.trace_add("write", lambda *_: self._render_model_list())
         self._render_model_list()
+        self.after(150, self._refresh_timer_status)
         self.after(200, self._poll_probe_queue)
         self.after(350, self._start_probe)
 
@@ -102,14 +107,86 @@ class SettingsApp(ctk.CTk):
         )
         ctk.CTkLabel(
             frame,
-            text="同步管理共享模型、推理强度、KVM 串行单实例内存/CPU 与每日定时（yuanbao_a / yuanbao_b）",
+            text="同步管理 API 自动定时模式开关、共享模型、推理强度与 KVM 串行资源（亦支持 Agents CLI 模式）",
             font=self._f_small,
             text_color="gray",
         ).grid(row=1, column=0, sticky="w", pady=(2, 0))
 
-    def _build_endpoint_card(self) -> None:
+    def _build_timer_mode_card(self) -> None:
         card = ctk.CTkFrame(self)
         card.grid(row=1, column=0, sticky="ew", padx=18, pady=6)
+        card.columnconfigure(0, weight=1)
+
+        info_box = ctk.CTkFrame(card, fg_color="transparent")
+        info_box.grid(row=0, column=0, padx=(12, 8), pady=(10, 4), sticky="ew")
+        info_box.columnconfigure(0, weight=1)
+
+        self.timer_status_label = ctk.CTkLabel(
+            info_box,
+            text="正在检测 API 自动定时模式状态...",
+            font=self._f_label,
+            anchor="w",
+        )
+        self.timer_status_label.grid(row=0, column=0, sticky="w")
+
+        self.timer_detail_label = ctk.CTkLabel(
+            info_box,
+            text="切换为通用 Agent（Codex / Antigravity / OpenCode）模式时，可一键关闭后台定时。",
+            font=self._f_small,
+            text_color="gray",
+            anchor="w",
+        )
+        self.timer_detail_label.grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+        btn_box = ctk.CTkFrame(card, fg_color="transparent")
+        btn_box.grid(row=0, column=1, padx=(4, 12), pady=(10, 4), sticky="e")
+
+        self.timer_enable_btn = ctk.CTkButton(
+            btn_box,
+            text="启动定时模式",
+            width=112,
+            height=30,
+            font=self._f_body,
+            fg_color=("#16a34a", "#15803d"),
+            hover_color=("#15803d", "#166534"),
+            command=self._on_enable_timer,
+        )
+        self.timer_enable_btn.grid(row=0, column=0, padx=(0, 6))
+
+        self.timer_disable_btn = ctk.CTkButton(
+            btn_box,
+            text="关闭定时任务",
+            width=112,
+            height=30,
+            font=self._f_body,
+            fg_color=("#d97706", "#b45309"),
+            hover_color=("#b45309", "#92400e"),
+            command=self._on_disable_timer,
+        )
+        self.timer_disable_btn.grid(row=0, column=1, padx=(0, 6))
+
+        self.timer_refresh_btn = ctk.CTkButton(
+            btn_box,
+            text="刷新",
+            width=58,
+            height=30,
+            font=self._f_body,
+            fg_color=("#4b5563", "#374151"),
+            command=self._refresh_timer_status,
+        )
+        self.timer_refresh_btn.grid(row=0, column=2)
+
+        ctk.CTkLabel(
+            card,
+            text="唯一权威提示源：.agents/skills/yuanbao-daily/SKILL.md（API 模式与 Agents 模式共用）",
+            font=self._f_small,
+            text_color="gray",
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=2, padx=12, pady=(0, 8), sticky="w")
+
+    def _build_endpoint_card(self) -> None:
+        card = ctk.CTkFrame(self)
+        card.grid(row=2, column=0, sticky="ew", padx=18, pady=6)
         card.columnconfigure(1, weight=1)
 
         ctk.CTkLabel(card, text="BASE_URL", font=self._f_label, width=96, anchor="w").grid(
@@ -147,7 +224,7 @@ class SettingsApp(ctk.CTk):
 
     def _build_models_card(self) -> None:
         card = ctk.CTkFrame(self)
-        card.grid(row=2, column=0, sticky="nsew", padx=18, pady=6)
+        card.grid(row=3, column=0, sticky="nsew", padx=18, pady=6)
         card.columnconfigure(1, weight=1)
         card.rowconfigure(2, weight=1)
 
@@ -188,7 +265,7 @@ class SettingsApp(ctk.CTk):
 
     def _build_runtime_card(self) -> None:
         card = ctk.CTkFrame(self)
-        card.grid(row=3, column=0, sticky="ew", padx=18, pady=6)
+        card.grid(row=4, column=0, sticky="ew", padx=18, pady=6)
         card.columnconfigure(1, weight=1)
 
         # 推理强度
@@ -240,7 +317,7 @@ class SettingsApp(ctk.CTk):
 
     def _build_footer(self) -> None:
         bar = ctk.CTkFrame(self, fg_color="transparent")
-        bar.grid(row=4, column=0, sticky="ew", padx=18, pady=(6, 14))
+        bar.grid(row=5, column=0, sticky="ew", padx=18, pady=(6, 14))
         bar.columnconfigure(0, weight=1)
         self.status_label = ctk.CTkLabel(
             bar, text="就绪", font=self._f_small, anchor="w", text_color="gray"
@@ -350,15 +427,41 @@ class SettingsApp(ctk.CTk):
         self._render_model_list()
         self._set_status(f"已选择模型：{model_id}（记得点击保存）")
 
-    def _on_save(self) -> None:
+    def _apply_timer_status(self, st: TimerStatus) -> None:
+        if st.service_active:
+            color = ("#2563eb", "#60a5fa")
+        elif st.timer_enabled and st.timer_active:
+            color = ("#16a34a", "#4ade80")
+        else:
+            color = ("#d97706", "#fbbf24")
+        self.timer_status_label.configure(text=st.summary_text, text_color=color)
+        if st.next_trigger:
+            detail = f"下次自动触发：{st.next_trigger}（systemd 单元已就绪）"
+        elif st.timer_enabled:
+            detail = f"每日 {st.daily_run_time} 触发，开机自启已启用"
+        else:
+            detail = "当前定时已关闭；通用 Agent 可直接调用 python -m auto_yuanbao agentctl 执行"
+        self.timer_detail_label.configure(text=detail)
+
+    def _refresh_timer_status(self) -> None:
+        try:
+            st = get_api_timer_status(shared_path=self.shared_path)
+        except Exception as exc:
+            self.timer_status_label.configure(
+                text=f"获取定时状态失败：{exc}",
+                text_color=("#dc2626", "#f87171"),
+            )
+            return
+        self._apply_timer_status(st)
+
+    def _collect_draft(self) -> AppSettings | None:
         try:
             mem = int(self.mem_var.get().strip())
             cores = int(self.cores_var.get().strip())
         except ValueError:
             self._set_status("单机内存和 CPU 核数必须是整数", error=True)
-            return
-
-        draft = AppSettings(
+            return None
+        return AppSettings(
             base_url=self.base_url_var.get(),
             api_key=self.api_key_var.get(),
             proxy=self.proxy_var.get(),
@@ -369,6 +472,38 @@ class SettingsApp(ctk.CTk):
             emu_cores=cores,
             daily_run_time=self.run_time_var.get(),
         )
+
+    def _on_enable_timer(self) -> None:
+        draft = self._collect_draft()
+        if draft is None:
+            return
+        try:
+            saved, save_notes = save_settings(draft, shared_path=self.shared_path)
+            st, timer_notes = set_api_timer_enabled(True, shared_path=self.shared_path)
+        except Exception as exc:
+            self._set_status(str(exc), error=True)
+            return
+        self.settings = saved
+        self.base_url_var.set(saved.base_url)
+        self._apply_timer_status(st)
+        all_notes = "；".join([*save_notes, *timer_notes])
+        self._set_status(all_notes or st.summary_text)
+
+    def _on_disable_timer(self) -> None:
+        try:
+            st, timer_notes = set_api_timer_enabled(
+                False, stop_running_service=True, shared_path=self.shared_path
+            )
+        except Exception as exc:
+            self._set_status(str(exc), error=True)
+            return
+        self._apply_timer_status(st)
+        self._set_status("；".join(timer_notes) or st.summary_text)
+
+    def _on_save(self) -> None:
+        draft = self._collect_draft()
+        if draft is None:
+            return
         try:
             saved, notes = save_settings(draft, shared_path=self.shared_path)
         except ValueError as exc:
@@ -377,6 +512,7 @@ class SettingsApp(ctk.CTk):
 
         self.settings = saved
         self.base_url_var.set(saved.base_url)
+        self._refresh_timer_status()
         extra = f"；{'；'.join(notes)}" if notes else ""
         self._set_status(
             f"保存成功：模型={saved.model_id} 强度={saved.reasoning_effort} "

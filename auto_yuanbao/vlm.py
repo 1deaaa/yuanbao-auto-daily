@@ -18,7 +18,7 @@ from typing import Any
 
 from openai import APIError, BadRequestError, OpenAI
 
-from .config import Config
+from .config import Config, load_system_prompt
 from .models import ScreenFrame, ToolResult, UsageRecord, UsageSummary
 from .tools import TOOL_DEFINITIONS
 
@@ -104,7 +104,7 @@ class VlmClient:
             base_url=config.base_url,
             timeout=config.model_request_timeout,
         )
-        self.system_prompt = config.prompt_path.read_text(encoding="utf-8").strip()
+        self.system_prompt = load_system_prompt(config.prompt_path)
         self.trim_trigger = trim_trigger
         self.trim_target = trim_target
 

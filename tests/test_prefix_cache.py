@@ -7,7 +7,7 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from auto_yuanbao.config import PROJECT_ROOT, Config
+from auto_yuanbao.config import DEFAULT_PROMPT_PATH, Config
 from auto_yuanbao.models import ScreenFrame, ToolResult
 from auto_yuanbao.vlm import VlmClient, _message_digest
 
@@ -18,7 +18,7 @@ def _make_config() -> Config:
         base_url="http://localhost:9999/v1",
         api_key="test-key",
         reasoning_effort="medium",
-        prompt_path=PROJECT_ROOT / "prompts" / "system.md",
+        prompt_path=DEFAULT_PROMPT_PATH,
     )
 
 

@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import dotenv_values
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SKILL_PROMPT_REL = ".agents/skills/yuanbao-daily/SKILL.md"
+DEFAULT_PROMPT_PATH = PROJECT_ROOT / DEFAULT_SKILL_PROMPT_REL
+
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*(?:\n|$)", re.DOTALL)
+_AGENT_ONLY_RE = re.compile(
+    r"<!--\s*AGENT_ONLY_START\s*-->.*?<!--\s*AGENT_ONLY_END\s*-->",
+    re.DOTALL,
+)
 
 VALID_REASONING_EFFORTS = frozenset(
     {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
@@ -50,14 +59,35 @@ def _resolve_path(raw: str, base_dir: Path) -> Path:
     return path if path.is_absolute() else (base_dir / path).resolve()
 
 
+def _resolve_prompt_path(raw: str, base_dir: Path) -> Path:
+    """解析提示词路径；若仅配置了旧版 prompts/system.md 且文件已迁移，则自动指向 SKILL.md。"""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return DEFAULT_PROMPT_PATH
+    resolved = _resolve_path(cleaned, base_dir)
+    if not resolved.is_file() and cleaned.replace("\\", "/") in {"prompts/system.md", "system.md"}:
+        if DEFAULT_PROMPT_PATH.is_file():
+            return DEFAULT_PROMPT_PATH
+    return resolved
+
+
+def load_system_prompt(path: Path) -> str:
+    """读取唯一权威提示源（支持标准 SKILL.md），剥离 YAML 头与外部 Agent 专用段落。"""
+    text = path.read_text(encoding="utf-8")
+    text = _FRONTMATTER_RE.sub("", text, count=1)
+    text = _AGENT_ONLY_RE.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
 @dataclass(frozen=True)
 class Config:
     """单实例运行所需的全部配置。"""
 
-    # VLM 模型与端点
-    model_id: str
-    base_url: str
-    api_key: str
+    # VLM 模型与端点（仅 API 自编排模式必需；Agents CLI 模式可不填密钥）
+    model_id: str = ""
+    base_url: str = ""
+    api_key: str = ""
     reasoning_effort: str = "medium"
     model_request_timeout: int = 180
 
@@ -87,7 +117,7 @@ class Config:
     # 资源与输出目录
     test_image_path: Path = PROJECT_ROOT / "assets" / "测试题目.png"
     test_audio_path: Path = PROJECT_ROOT / "assets" / "语音测试.wav"
-    prompt_path: Path = PROJECT_ROOT / "prompts" / "system.md"
+    prompt_path: Path = DEFAULT_PROMPT_PATH
     state_dir: Path = PROJECT_ROOT / "state"
     report_dir: Path = PROJECT_ROOT / "reports"
 
@@ -100,7 +130,7 @@ class Config:
         return self.state_dir / f"{self.instance_name}.json"
 
     @classmethod
-    def from_env(cls, env_file: Path | None = None) -> Config:
+    def from_env(cls, env_file: Path | None = None, *, require_vlm: bool = True) -> Config:
         """从 .env（及可选 SHARED_ENV_FILE）和进程环境变量加载配置。"""
         base_dir = env_file.resolve().parent if env_file is not None else PROJECT_ROOT
         file_values: dict[str, str] = {}
@@ -131,13 +161,13 @@ class Config:
             return merged.get(key, default).strip()
 
         api_key = get("API_KEY") or get("LOCAL_LLM_API_KEY") or get("OPENAI_API_KEY")
-        if not api_key:
-            raise ValueError("缺少 API_KEY（或 LOCAL_LLM_API_KEY / OPENAI_API_KEY）配置")
-
         model_id = get("MODEL_ID")
         base_url = get("BASE_URL")
-        if not model_id or not base_url:
-            raise ValueError("缺少 MODEL_ID 或 BASE_URL 配置")
+        if require_vlm:
+            if not api_key:
+                raise ValueError("缺少 API_KEY（或 LOCAL_LLM_API_KEY / OPENAI_API_KEY）配置")
+            if not model_id or not base_url:
+                raise ValueError("缺少 MODEL_ID 或 BASE_URL 配置")
 
         effort = get("REASONING_EFFORT", "medium").lower()
         if effort not in VALID_REASONING_EFFORTS:
@@ -183,7 +213,9 @@ class Config:
             ),
             test_image_path=_resolve_path(get("TEST_IMAGE_PATH", "assets/测试题目.png"), PROJECT_ROOT),
             test_audio_path=_resolve_path(get("TEST_AUDIO_PATH", "assets/语音测试.wav"), PROJECT_ROOT),
-            prompt_path=_resolve_path(get("PROMPT_PATH", "prompts/system.md"), PROJECT_ROOT),
+            prompt_path=_resolve_prompt_path(
+                get("PROMPT_PATH", DEFAULT_SKILL_PROMPT_REL), PROJECT_ROOT
+            ),
             state_dir=_resolve_path(get("STATE_DIR", "state"), PROJECT_ROOT),
             report_dir=_resolve_path(get("REPORT_DIR", "reports"), PROJECT_ROOT),
         )

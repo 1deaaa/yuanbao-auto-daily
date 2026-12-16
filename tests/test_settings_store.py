@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
 from auto_yuanbao.settings_store import (
+    DEFAULT_DEPLOY_SYSTEMD_DIR,
     AppSettings,
     build_probe_candidates,
+    get_api_timer_status,
     load_settings,
     normalize_base_url,
     save_settings,
+    set_api_timer_enabled,
 )
 
 
@@ -101,6 +105,73 @@ class TestSettingsStore(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 save_settings(bad_mem, shared_path=shared, instance_paths=(), systemd_user_dir=None)
+
+    def test_timer_status_and_enable_disable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shared = root / ".env.shared"
+            shared.write_text(
+                "BASE_URL=http://localhost:3050/v1\nMODEL_ID=m\nDAILY_RUN_TIME=00:25\nEMU_MEMORY_MB=3072\nEMU_CORES=3\n",
+                encoding="utf-8",
+            )
+            sd = root / "systemd"
+            calls: list[list[str]] = []
+            state = {"enabled": False, "active": False, "service_active": True}
+
+            def fake_ctl(args: list[str]) -> subprocess.CompletedProcess[str]:
+                calls.append(args)
+                if args[:2] == ["enable", "--now"]:
+                    state["enabled"] = True
+                    state["active"] = True
+                elif args[:2] == ["disable", "--now"]:
+                    state["enabled"] = False
+                    state["active"] = False
+                elif args[:1] == ["stop"]:
+                    state["service_active"] = False
+                elif args[:2] == ["show", "yuanbao-daily.timer"]:
+                    u_st = "enabled" if state["enabled"] else "disabled"
+                    a_st = "active" if state["active"] else "inactive"
+                    return subprocess.CompletedProcess(
+                        args,
+                        0,
+                        f"UnitFileState={u_st}\nActiveState={a_st}\nNextElapseUSecRealtime=Tue 2026-12-17 00:25:00 CST\n",
+                        "",
+                    )
+                elif args[:2] == ["show", "yuanbao-daily.service"]:
+                    s_st = "active" if state["service_active"] else "inactive"
+                    return subprocess.CompletedProcess(args, 0, f"ActiveState={s_st}\nResult=success\n", "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            st_on, notes_on = set_api_timer_enabled(
+                True,
+                shared_path=shared,
+                instance_paths=(),
+                systemd_user_dir=sd,
+                deploy_systemd_dir=DEFAULT_DEPLOY_SYSTEMD_DIR,
+                ctl_runner=fake_ctl,
+            )
+            self.assertTrue(st_on.installed)
+            self.assertTrue(st_on.timer_enabled)
+            self.assertTrue(st_on.timer_active)
+            self.assertEqual(st_on.daily_run_time, "00:25")
+            self.assertTrue(any("daemon-reload" in c for c in calls))
+            self.assertTrue(any("00:25" in n or "开启" in n for n in notes_on))
+
+            st_off, _ = set_api_timer_enabled(
+                False,
+                stop_running_service=True,
+                shared_path=shared,
+                instance_paths=(),
+                systemd_user_dir=sd,
+                ctl_runner=fake_ctl,
+            )
+            self.assertFalse(st_off.timer_enabled)
+            self.assertFalse(st_off.timer_active)
+            self.assertFalse(st_off.service_active)
+            snap = get_api_timer_status(
+                shared_path=shared, instance_paths=(), systemd_user_dir=sd, ctl_runner=fake_ctl
+            )
+            self.assertIn("已关闭", snap.summary_text)
 
 
 if __name__ == "__main__":

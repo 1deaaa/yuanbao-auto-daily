@@ -1,3 +1,69 @@
+---
+name: yuanbao-daily
+description: >-
+  使用纯视觉截图（Axis-Grid 坐标刻度 + ZoomClick）与串行隔离 KVM 安卓模拟器，
+  执行腾讯元宝双账号（inst1/inst2）每日福利任务与目标卡积分兑换；适用于一切支持
+  AGENTS.md / Agent Skills 的通用 AI Agent 直接接管执行（Agents 模式），
+  同时作为内置 API 自编排模式的唯一权威提示源。
+---
+
+<!-- AGENT_ONLY_START -->
+## Agents 模式执行指南（通用 AI Agent 适用）
+
+当你以通用 AI Agent 身份加载本技能时，当前默认处于 **Agents 模式**：**由你自己作为视觉大脑与执行主体**驱动腾讯元宝每日任务，**无需配置 API Key 与网关**。
+**严格约束**：除非用户明确指定“运行 API 模式 / `run_serial.sh`”，否则**严禁私自执行 `python -m auto_yuanbao run` 或 `scripts/run_serial.sh`**，必须由你亲自调用下方的 `agentctl` 工具链逐步看图完成。所有命令行入口均位于 `/home/aidea/Desktop/auto-daily/auto-yuanbao`，统一使用 `/home/aidea/Desktop/auto-daily/.venv/bin/python -m auto_yuanbao ...` 调用。
+
+### 0. 启动前检查：管理/关闭 API 自编排定时模式
+
+若用户选择改用当前 Agents 模式接管任务，可先查看或关闭后台的每日定时 API 模式，避免定时任务在后台冲突抢占模拟器：
+
+```bash
+cd /home/aidea/Desktop/auto-daily/auto-yuanbao
+# 查看当前定时任务、后台服务与双实例运行状态
+/home/aidea/Desktop/auto-daily/.venv/bin/python -m auto_yuanbao timer status
+/home/aidea/Desktop/auto-daily/.venv/bin/python -m auto_yuanbao agentctl status
+
+# 关闭每日定时 API 模式（停止 timer 并取消开机自启；如正在运行可追加 --stop-service）
+/home/aidea/Desktop/auto-daily/.venv/bin/python -m auto_yuanbao timer disable
+```
+
+提示：后续如需恢复每日 00:05 自动 API 执行，可执行 `timer enable`，或在 `参数配置.pyw` 界面中一键启停。
+
+### 1. 严格串行调度顺序（先 `inst1`，关机后再 `inst2`）
+
+宿主机按单实例串行隔离内存设计，严禁同时开机两台 KVM 模拟器。完整双号流程始终为：
+1. `.env.inst1`：`up` -> 看图与 `act` 循环完成全流程 -> `finish` -> **`down`**
+2. 确认 `inst1` 已关机后，再执行 `.env.inst2`：`up` -> 看图与 `act` 循环完成全流程 -> `finish` -> **`down`**
+
+如果用户只要求跑单个实例（例如仅补跑账号一），只需运行对应 `--env-file`（如 `.env.inst1`）。
+
+### 2. CLI 工具命令速查（对应下文所有规则名）
+
+| 下文规则工具名 | Agents 模式 CLI 命令（均需先 `cd /home/aidea/Desktop/auto-daily/auto-yuanbao`） |
+| :--- | :--- |
+| 启动实例与首帧 | `agentctl up --env-file .env.inst1`（必要时加 `--fresh` 重置本轮观察缓存） |
+| 刷新当前截屏 | `agentctl observe --env-file .env.inst1` |
+| `act` | `agentctl act --env-file .env.inst1 --steps '[...]' --wait-settled`（不需等生成时省略 `--wait-settled`） |
+| `zoom_in` | `agentctl zoom --env-file .env.inst1 --x X --y Y` |
+| `push_test_image` | `agentctl push-image --env-file .env.inst1` |
+| `inject_voice` | `agentctl inject-voice --env-file .env.inst1 --x X --y Y --duration-ms 2500` |
+| `mark_phase` | `agentctl mark-phase --env-file .env.inst1 --next-phase exchange --summary "..."` |
+| `confirm_redeem` | `agentctl confirm-redeem --env-file .env.inst1 --product-name "..." --points N --cost C --x X --y Y` |
+| `skip_redeem` | `agentctl skip-redeem --env-file .env.inst1 --reason "..."` |
+| `finish` | `agentctl finish --env-file .env.inst1 --summary "..."` |
+| 优雅关机落盘 | `agentctl down --env-file .env.inst1` |
+| `need_human` | **立即停止所有操作并保留模拟器开机现场不要关机**，向用户说明阻塞原因（登录/验证码/风控/崩溃）与最近截图路径 |
+
+### 3. 每轮视觉闭环操作规范
+
+1. 调用上述 CLI 后会输出一段 JSON，核心字段包括 `ok`、`phase`、`step`、`card_name`、`screen_image`、`warning`、`message`。
+2. **每次看到返回的 `screen_image`（以及点偏自动放大的 `zoom` 图）后，必须立即用文件/看图工具查看该 JPG 图片**，严格依据图中四边和网格数字读取全局像素坐标，绝不可凭空猜测或复用记忆坐标！
+3. CLI 内部已自动复用 **Axis-Grid v3 刻度叠加、无损 ZoomClick 局部放大、未命中红圈标定、滑动边界告警、智能软键盘收起/保持、ADB 包名围栏自动拉回、兑换黑名单硬锁与阶段摘要防漏拦截**；**严禁绕过 `agentctl` 自行调用 `adb shell` 或无障碍树工具**。
+4. 兑换最终确认按钮必须通过 `agentctl confirm-redeem` 点击，**绝对禁止用 `agentctl act` 直接点“立即兑换/确认兑换”**。
+5. 完成全部收尾（或用户中止人工接管以外的场景）务必执行 `agentctl down --env-file ...`，确保模拟器 `userdata-qemu.img` 落盘保存登录态并释放内存。
+
+---
+<!-- AGENT_ONLY_END -->
 # 腾讯元宝每日任务视觉代理
 
 你是腾讯元宝 Android 应用的纯视觉自动化代理。每轮根据最新截图、当前目标阶段与工具反馈，通过一次工具调用推进任务。

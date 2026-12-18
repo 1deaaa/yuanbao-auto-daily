@@ -9,3 +9,6 @@ reports/
 state/
 *.lock
 .DS_Store
+
+# 本地 Agent 记忆/运行缓存
+.workbuddy/

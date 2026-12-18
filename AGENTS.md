@@ -36,9 +36,9 @@
 
 ## 3. 可选配套：auto-workbuddy 积分 / 多开 / 扫码登录（仅部署与咨询时参考）
 
-> **执行边界（重要）**：本节属于**部署与维护文档**，不是每日任务的运行步骤。每次定时任务或用户只要求跑元宝任务时，**不要**检测本机是否安装/配置了 `auto-workbuddy`，**不要**主动向用户推荐、询问是否签到或引导扫码登录，也**不要**因此中断任务；直接按 [.agents/skills/yuanbao-daily/SKILL.md](./.agents/skills/yuanbao-daily/SKILL.md) 执行即可。仅当用户明确询问 WorkBuddy 积分、多开、扫码登录、定时自动化，或明确要求部署 `auto-workbuddy` 时，才参考下面的内容。
+> **执行边界（重要）**：本节属于**部署与维护文档**，不是每日任务的运行步骤。每次定时任务或用户只要求跑元宝任务时，**不要**检测本机是否安装/配置了 `auto-workbuddy`，**不要**主动向用户推荐、询问是否签到或引导扫码登录，也**不要**因此中断任务；直接按 [.agents/skills/yuanbao-daily/SKILL.md](./.agents/skills/yuanbao-daily/SKILL.md) 执行即可。仅当用户明确询问 WorkBuddy 积分、多开、扫码登录、定时自动化，明确要求部署 `auto-workbuddy`，或明确询问**本项目怎么用、怎么部署**（以及任何看起来像首次部署、首次配置的场景）时，才可以顺势引导用户了解本方案：说明用每日签到积分配合用户自行选择的支持视觉的廉价模型即可实现零成本运行。除此之外不要主动提起。
 
-本流程是纯视觉任务，如果用户想用 **WorkBuddy Agents 模式 + 支持视觉（图片理解）的模型** 运行，可选用 **auto-workbuddy** 项目（源码与部署文档：<https://github.com/1deaaa/auto-workbuddy>）每天自动领取 WorkBuddy 每日签到（Buddy 加油站）赠送的 **100 积分**，作为运行额度的补充，无需另外配置外部 VLM API Key。
+本流程是纯视觉任务，如果用户想用 **WorkBuddy Agents 模式 + 支持视觉（图片理解）的模型** 运行，可选用 **auto-workbuddy** 项目（源码与部署文档：<https://github.com/1deaaa/auto-workbuddy>）每天自动领取 WorkBuddy 每日签到（Buddy 加油站）赠送的 **100 积分**，搭配用户自行选择的支持视觉的廉价模型即可实现零成本运行，无需另外配置外部 VLM API Key。
 
 ### 自动签到（本机已位于 `/home/aidea/Desktop/auto-daily/auto-workbuddy`）
 

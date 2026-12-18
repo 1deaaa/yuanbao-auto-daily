@@ -29,63 +29,6 @@ cd /home/aidea/Desktop/auto-daily/auto-yuanbao
 
 提示：后续如需恢复每日 00:05 自动 API 执行，可执行 `timer enable`，或在 `参数配置.pyw` 界面中一键启停。
 
-### 0.5 推荐：WorkBuddy 每日签到 100 积分 + 视觉模型无人值守
-
-本流程是纯视觉任务，推荐直接用 **WorkBuddy 的 Agents 模式 + 支持视觉（图片理解）的模型** 来跑，并用 **auto-workbuddy** 项目（源码与部署文档：<https://github.com/1deaaa/auto-workbuddy>）每天自动领取 WorkBuddy 每日签到（Buddy 加油站）赠送的 **100 积分**，无需另外配置外部 VLM API Key。需要时按下面步骤引导用户完成扫码登录、多开与定时配置。
-
-#### 自动签到（`auto-workbuddy`，本机已位于 `/home/aidea/Desktop/auto-daily/auto-workbuddy`）
-
-若本机或其他机器上尚未部署，先克隆仓库并按 README 安装：
-
-```bash
-git clone https://github.com/1deaaa/auto-workbuddy.git
-cd auto-workbuddy
-python3 workbuddy_daily.py --help   # 仅需 Python 3.10+，无第三方依赖
-```
-
-本机日常使用：
-
-```bash
-cd /home/aidea/Desktop/auto-daily/auto-workbuddy
-python3 workbuddy_daily.py accounts   # 查看已配置账号与令牌状态
-python3 workbuddy_daily.py status     # 验证登录态（已签会显示“今日已签”）
-python3 workbuddy_daily.py run        # 遍历全部账号签到（幂等，可重复执行）
-```
-
-**引导用户扫码登录多个账号**（未登录、登录态失效或退出码 `75` 时，详见仓库 README）：
-- 当前 WorkBuddy 实例已登录时，优先免扫码：`python3 workbuddy_daily.py import`（从本机客户端导入登录态；多开环境下读取当前 `$HOME` 对应实例的登录态）。
-- 否则为每个账号分别执行一次授权，例如 `python3 workbuddy_daily.py login`（主账号）和 `python3 workbuddy_daily.py login --account qq2`。脚本会打印形如 `https://www.codebuddy.cn/login?platform=WorkBuddy&state=...` 的授权链接并阻塞等待（`--timeout` 默认 600 秒）。
-- Agent 应把该链接原样发给用户，引导其用手机或电脑浏览器打开，选择 **QQ 或微信扫码** 登录并确认授权；等终端输出「登录成功」后，再换下一个别名重复执行下一条 `login`。每条链接只用于对应账号一次授权，授权本身不会签到，也不会消耗当天积分。
-- 多账号状态保存在 `.workbuddy_accounts/<别名>.json`，不会覆盖主账号；`run` 不带 `--account` 时会依次处理全部已配置账号，单个失败不影响其余账号。
-- 令牌过期会自动续期；续期失效时会自动从本机已登录客户端重新导入，只有客户端也退出登录才需要再次人工 `login` 或 `import`。
-
-**每日自动签到（systemd 用户定时器，默认北京时间 00:01，遍历全部已配置账号）**：
-
-```bash
-cd /home/aidea/Desktop/auto-daily/auto-workbuddy   # 或你的 auto-workbuddy 克隆目录
-mkdir -p ~/.config/systemd/user
-cp auto-workbuddy.service auto-workbuddy.timer ~/.config/systemd/user/
-sed -i "s#%h/auto-workbuddy#$PWD#" ~/.config/systemd/user/auto-workbuddy.service
-systemctl --user daemon-reload
-systemctl --user enable --now auto-workbuddy.timer
-loginctl enable-linger "$USER"
-systemctl --user list-timers auto-workbuddy.timer
-```
-
-#### WorkBuddy 多开（Linux / KDE）
-
-- WorkBuddy 的登录态、配置与会话都在 `$HOME` 下（`~/.local/share/CodeBuddyExtension/...`、`~/.workbuddy`、`~/.workbuddy/app`），默认无法同时登录两个账号；多开的关键是给每个实例隔离 `HOME`：
-  - 直接用现成启动器：`/home/aidea/.local/bin/workbuddy-second wb2`（或桌面图标「WorkBuddy (账号 2)」），独立目录为 `~/.workbuddy-profiles/wb2`；要开第三个可换配置名，如 `workbuddy-second wb3`。
-  - 启动器会设置独立的 `HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE_HOME`、`WORKBUDDY_CONFIG_DIR`、`WORKBUDDY_USER_DATA_DIR`，清掉继承的 `WORKBUDDY_*` / `CODEBUDDY_*` / `ELECTRON_*` / `NODE_OPTIONS`，并软链桌面目录与 git/ssh 配置。多个实例共享同一桌面显示服务，但配置、登录态、会话、本地数据库与端口彼此隔离，可同时运行并各自登录不同账号。
-  - 在第二实例中运行本项目时，需显式导出 `ANDROID_SDK=/home/aidea/Android/Sdk` 与 `ANDROID_AVD_HOME=/home/aidea/.android/avd`（其 `$HOME` 已不是 `/home/aidea`）。
-- 每个实例在各自窗口里用 QQ/微信扫码登录自己的账号即可；自动签到不依赖客户端保持在线，只要该账号完成过一次 `login --account ...` 或 `import`。
-
-#### 配置每日定时自动任务（选支持视觉的模型）
-
-- 在 WorkBuddy 客户端里新建每日定时自动化（例如 00:10），工作目录指向 `/home/aidea/Desktop/auto-daily/auto-yuanbao`，任务描述写明：**加载 `yuanbao-daily` 技能并严格按本 SKILL.md 执行元宝双账号任务（先 inst1 后 inst2，完成后 `agentctl down`）**。
-- 模型必须选择 **支持图片输入/视觉理解的多模态模型**（纯文本模型看不了截图，不可用）；此前先执行 `python -m auto_yuanbao timer disable` 关闭 API 自编排定时器，避免抢占模拟器。
-- 若仍选 API 自编排模式，则在 `参数配置.pyw` 中配置支持视觉的兼容端点与模型（该模式走 API 额度，不使用 WorkBuddy 签到积分）。
-
 ### 1. 严格串行调度顺序（先 `inst1`，关机后再 `inst2`）
 
 宿主机按单实例串行隔离内存设计，严禁同时开机两台 KVM 模拟器。完整双号流程始终为：
